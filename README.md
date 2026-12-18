@@ -36,3 +36,24 @@ npm test
   gltfpack et FFmpeg. Les tests de rendu et de compression sont exécutés chez l’hôte Three.js.
 
 Voir [le guide commun](../meta-factory/docs/FACTORY.md) pour les rôles et les surcharges.
+
+## Contrôle vidéo des GLB
+
+Dans la fiche d’un modèle, ouvrir **Contrôle 360°**. La vue inspecte le fichier courant du projet,
+quelle que soit la révision affichée dans la visionneuse. Choisir le tour complet ou une animation.
+Les clips sont normalisés sur quatre secondes à 12 images par seconde pour la comparaison.
+Le rendu animé montre deux angles synchronisés. Une planche PNG regroupe six instants.
+Les sorties sont mises en cache par contenu, mode et index dans .cache/assets/reviews.
+
+Le serveur hôte déclare `plugins.assetVideo` à true. Le dernier argument optionnel de mountAssetRoutes
+retourne les budgets et les extensions non prises en charge pour le moteur. Fournir la même politique
+à assetAgents. L’outil `asset_video` accepte les mêmes paramètres que la route de contrôle.
+Les relecteurs reçoivent le MP4 si le modèle le permet, sinon une planche contact.
+
+**Avis du modèle local** envoie uniquement le rendu au relecteur local paramétré dans Personnel.
+La route refuse un autre provider ou un serveur hors boucle locale. Il n’y a pas de bascule vers Codex.
+L’avis visuel est indicatif, sans modification du modèle ni validation automatique.
+
+Le [validateur Khronos](https://github.com/KhronosGroup/glTF-Validator) vérifie la conformité du fichier.
+Les dimensions sont des bornes géométriques en pose initiale. Un budget dépassé produit un avertissement.
+Le chargement dans le moteur et les interactions du jeu restent à vérifier séparément.

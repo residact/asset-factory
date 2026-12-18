@@ -1,3 +1,5 @@
+import { localReview } from "./local-review.ts";
+import { reviewAsset, type ReviewOptions, type ReviewPolicy } from "./review.ts";
 import { TYPES } from "meta-factory/http";
 import express, { type Request, type Response, type RequestHandler, type Express } from "express";
 import { extname } from "node:path";
@@ -12,7 +14,16 @@ listTextureLibrary, listThreeExamples, readThreeExample, TEXTURE_CATEGORIES,
 export function mountAssetRoutes(app: Express, F: () => AssetFactory,
   wrap: (fn: (req: Request, res: Response) => unknown) => RequestHandler,
   body: (req: Request) => Record<string, unknown>,
-  HttpError: new (status: number, message: string) => Error) {
+  HttpError: new (status: number, message: string) => Error,
+  policy: (factory: AssetFactory) => ReviewPolicy = f => f.m.budgets.assets) {
+  app.post("/api/assets/review/local", wrap(req => {
+    const f = F();
+    return localReview(f.m, body(req) as unknown as ReviewOptions, policy(f));
+  }));
+  app.post("/api/assets/review", wrap(req => {
+    const f = F();
+    return reviewAsset(f.m.root, body(req) as unknown as ReviewOptions, policy(f));
+  }));
   // --------------------------------------------------------------- assets du jeu (lecture)
   app.get("/api/assets", wrap(() => ({ assets: listAssets(F().m, F().m.tickets.prefix), ateliers: F().listAteliers() })));
   app.get(

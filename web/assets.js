@@ -757,6 +757,9 @@ export function mountAssets(root, { query = new URLSearchParams() } = {}) {
           h("h2", baseName(path)),
           h("span.mono.muted.small", path)),
         h("span.spacer"),
+        a.ext === ".glb" && store.config?.plugins?.assetVideo ? h("button.btn.small", {
+          type:"button", onclick: () => openVideoReview(path)
+        }, "Contrôle 360°") : null,
         a.ext === ".glb" ? h("button.btn.small.ghost", { type: "button", title: "Simplifier le maillage (.glb) pour les performances du jeu", onclick: () => openSimplifyAssetModal(path, () => { load(); loadHistory(); renderStage(); }, { info: d.info, size: a.size }) }, icon("gauge", 14), "Simplifier") : null,
         a.ext === ".glb" ? h("button.btn.small.ghost", { type: "button", title: "Enregistrer la vue en PNG", onclick: () => captureView() }, icon("camera", 14), "Capture") : null,
         a.ext === ".glb" ? createVideoRecordButton({
@@ -1190,4 +1193,53 @@ export function mountAteliers(root) {
     update() {},
     unmount() { dead = true; clearTimeout(timer); },
   };
+}
+
+async function openVideoReview(path) {
+  const panel = h("div.ticket-form", "Analyse du GLB…");
+  modal({title:"Contrôle 360° · " + baseName(path), body:panel, wide:true});
+  try {
+    const facts = await api.reviewAsset(path,"inspect");
+    const result = h("div");
+    const select = h("select", { "aria-label":"Vue du modèle" },
+      h("option", {value:"turntable"}, "Tour complet"),
+      facts.clips.map((clip,i) => h("option", {value:String(i)}, clip.name + " · " + clip.duration.toFixed(2) + " s")));
+    const start = h("button.btn.primary", { type:"button", onclick:async () => {
+      start.disabled = select.disabled = true;
+      fill(result, "Rendu des 48 images…");
+      try {
+        const orbit = select.value === "turntable";
+        const mode = orbit ? "turntable" : "animation";
+        const clip = orbit ? 0 : Number(select.value);
+        const r = await api.reviewAsset(path, mode, clip);
+        const report = h("p");
+        const review = h("button.btn", { type:"button", onclick: async () => {
+          review.disabled = true;
+          report.textContent = "Analyse par le relecteur local…";
+          try {
+            const answer = await api.localAssetReview(path,mode,clip);
+            report.textContent = answer.model + " · " + answer.media + " — " + answer.text;
+          } catch(e) { report.textContent = e.message; }
+          finally { review.disabled = false; }
+        } }, "Avis du modèle local");
+        if (!panel.isConnected) return;
+        fill(result,
+          h("video", {controls:true, autoplay:true, muted:true, loop:true, style:{width:"100%",maxHeight:"48vh"}, src:fileUrl(r.video)}),
+          h("div.row",
+            h("a.btn", {href:fileUrl(r.video),download:"controle.mp4"}, "Télécharger le MP4"),
+            h("a.btn", {href:fileUrl(r.sheet),download:"controle.png"}, "Planche des six vues"),review),
+          report,
+          h("img", {style:{width:"100%"},alt:"Six instants de la vidéo",src:fileUrl(r.sheet)}));
+      } catch(e) { fill(result, h("p.warn-text",e.message)); }
+      finally { start.disabled = select.disabled = false; }
+    }}, "Générer la vidéo");
+    fill(panel,
+      h("p", [fmtBytes(facts.bytes),facts.triangles+" triangles",facts.materials+" matériaux",
+        facts.dimensions && facts.dimensions.join(" × ")+" m",facts.clips.length+" animations"].filter(Boolean).join(" · ")),
+      h("p.muted.small", "Validation Khronos glTF · " + facts.validation.errors + " erreur(s) · " +
+        facts.validation.warnings + " avertissement(s)" + (facts.validation.truncated ? " · rapport tronqué" : "")),
+      facts.validation.issues.map(i=>h("p.warn-text",i.code + " " + (i.pointer ?? "") + " " + i.message)),
+      facts.warnings.map(w=>h("p.warn-text",w)),
+      h("div.row",select,start), result);
+  } catch(e) { fill(panel,h("p.warn-text",e.message)); }
 }

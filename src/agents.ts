@@ -1,3 +1,4 @@
+import { reviewTool, type ReviewPolicy } from "./review.ts";
 import { atelierTools, type AtelierAgentRole, type AtelierTaskType } from "./atelier.ts";
 import { resolveAsset, type Manifest } from "meta-factory/config";
 import type { AgentPlugin } from "meta-factory/agent-kit";
@@ -16,12 +17,12 @@ export interface AgentSpec extends Base {
   /** Relecteur visuel d'un ticket produit dans l'usine d'assets d'un atelier. */
   atelierReview?: boolean;
 }
-export function assetAgents(m: Manifest, host: AssetHost): AgentPlugin {
+export function assetAgents(m: Manifest, host: AssetHost, policy: ReviewPolicy = m.budgets.assets): AgentPlugin {
   return {
-    ticketTools: ["deleguer_atelier", "lister_ateliers"],
+    ticketTools: ["deleguer_atelier", "lister_ateliers", "asset_video"],
     compactRoles: ["atelier"],
     afterRun: cid => { void host.onAtelierTurnEnd?.(cid); },
-    tools: [...delegationTools(host), ...atelierTools({
+    tools: [reviewTool(host, policy), ...delegationTools(host), ...atelierTools({
       proposeVersion: (cid, a, cwd) => {
         if (!host.proposeVersion) throw new Error("atelier indisponible");
         return host.proposeVersion(cid, a, cwd);
@@ -136,6 +137,7 @@ export function assetAgents(m: Manifest, host: AssetHost): AgentPlugin {
       const domain = spec.atelierDomain ?? "modele";
       if (domain === "pilote") {
         return ([
+          "asset_video",
           "read", "bash_lecture", "skill",
           "definir_conception_atelier", "soumettre_conception_atelier", "inserer_jalon_atelier",
           "creer_tache_atelier", "lister_taches_atelier", "lire_tache_atelier", "modifier_tache_atelier", "commenter_tache_atelier",
@@ -145,6 +147,7 @@ export function assetAgents(m: Manifest, host: AssetHost): AgentPlugin {
       }
       if (domain === "animation") {
         return ([
+          "asset_video",
           "read", "bash_lecture", "skill",
           "lister_taches_atelier", "lire_tache_atelier", "commenter_tache_atelier",
           "inspecter_assemblage_atelier", "lister_exemples_three", "lire_exemple_three", "lister_bibliotheque_modeles",
@@ -153,6 +156,7 @@ export function assetAgents(m: Manifest, host: AssetHost): AgentPlugin {
       }
       if (domain === "texture") {
         return ([
+          "asset_video",
           "read", "bash_lecture", "skill",
           "lister_taches_atelier", "lire_tache_atelier", "commenter_tache_atelier",
           "inspecter_assemblage_atelier", "lister_bibliotheque_modeles", "lister_bibliotheque_textures",
@@ -160,6 +164,7 @@ export function assetAgents(m: Manifest, host: AssetHost): AgentPlugin {
         ]);
       }
       return ([
+          "asset_video",
         "read", "bash_lecture", "skill",
         "lister_taches_atelier", "lire_tache_atelier", "commenter_tache_atelier",
         "inspecter_assemblage_atelier", "lire_source_piece_atelier", "mesurer_chevauchements_atelier",
@@ -168,6 +173,7 @@ export function assetAgents(m: Manifest, host: AssetHost): AgentPlugin {
     }
     if (spec.atelierReview) {
       return ([
+          "asset_video",
         "read", "bash_lecture",
         "inspecter_assemblage_atelier", "lire_source_piece_atelier", "mesurer_chevauchements_atelier",
         "previsualiser_animation", "capturer_angle_atelier", "capturer_video_atelier", "verdict",
@@ -177,6 +183,7 @@ export function assetAgents(m: Manifest, host: AssetHost): AgentPlugin {
       const baseWorker = m.agents.ouvrier.tools.filter((t) => t !== "run_check");
       if (spec.atelierTaskType === "animation") {
         return ([
+          "asset_video",
           "read", "bash_lecture", "skill",
           "lister_exemples_three", "lire_exemple_three",
           "inspecter_assemblage_atelier", "definir_animation_atelier", "previsualiser_animation", "capturer_video_atelier",
@@ -185,6 +192,7 @@ export function assetAgents(m: Manifest, host: AssetHost): AgentPlugin {
       }
       if (spec.atelierTaskType === "assemblage") {
         return ([
+          "asset_video",
           "read", "bash_lecture", "skill",
           "inspecter_assemblage_atelier", "lire_source_piece_atelier", "mesurer_chevauchements_atelier",
           "assembler", "comparer_reference", "rapport",
@@ -192,11 +200,13 @@ export function assetAgents(m: Manifest, host: AssetHost): AgentPlugin {
       }
       if (spec.atelierTaskType === "texture") {
         return ([
+          "asset_video",
           ...baseWorker, ...(m.agents.specialites.asset?.tools ?? ["three_asset"]),
           "lister_bibliotheque_textures", "assembler", "rapport",
         ]);
       }
       return ([
+          "asset_video",
         ...baseWorker,
         ...(m.agents.specialites.asset?.tools ?? ["three_asset"]),
         "mesurer_references", "generer_piece", "ebaucher", "comparer_reference",

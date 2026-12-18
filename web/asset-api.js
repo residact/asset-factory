@@ -2,6 +2,8 @@ import { req, ApiError } from "./client.js";
 const enc = encodeURIComponent;
 export const assetApi = {
   /** Inventaire des assets du jeu et ateliers. */
+  reviewAsset: (path, mode, clip = 0) => req("POST", "/api/assets/review", {path, mode, clip}),
+  localAssetReview: (path,mode,clip) => req("POST", "/api/assets/review/local", {path,mode,clip}),
   assets: () => req("GET", "/api/assets"),
   assetHistory: (path) => req("GET", `/api/assets/history?path=${enc(path)}`),
   simplifyAsset: (path, ratio, agressif = false, preview = false, extra = {}) =>
