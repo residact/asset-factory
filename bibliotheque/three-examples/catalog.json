@@ -1,0 +1,74 @@
+[
+  {
+    "id": "webgl_animation_keyframes",
+    "title": "Animation Keyframes (GLTFLoader + AnimationMixer)",
+    "category": "animation",
+    "summary": "Charger un modèle glTF animé avec GLTFLoader, piloter la lecture avec THREE.AnimationMixer et avancer chaque frame via Clock.getDelta().",
+    "tags": ["gltf", "mixer", "keyframes", "boucle"],
+    "file": "webgl_animation_keyframes.js",
+    "url": "https://threejs.org/examples/#webgl_animation_keyframes"
+  },
+  {
+    "id": "webgl_animation_skinning_blending",
+    "title": "Transitions & CrossFade entre clips",
+    "category": "animation",
+    "summary": "Enchaîner plusieurs actions (idle, walk, run) sans à-coup grâce à prepareCrossFade, crossFadeTo, fadeIn/fadeOut et setEffectiveWeight.",
+    "tags": ["blending", "crossfade", "weight", "transitions"],
+    "file": "webgl_animation_skinning_blending.js",
+    "url": "https://threejs.org/examples/#webgl_animation_skinning_blending"
+  },
+  {
+    "id": "webgl_animation_skinning_morph",
+    "title": "Machine à états & Morph Targets",
+    "category": "animation",
+    "summary": "Combiner clips bouclés (Idle, Walking, Running) et actions ponctuelles (Jump, Yes, Wave) avec LoopOnce et clampWhenFinished.",
+    "tags": ["etat", "morph", "looponce", "clamp"],
+    "file": "webgl_animation_skinning_morph.js",
+    "url": "https://threejs.org/examples/#webgl_animation_skinning_morph"
+  },
+  {
+    "id": "webgl_animation_multiple",
+    "title": "Clonage & multiples AnimationMixer (SkeletonUtils)",
+    "category": "animation",
+    "summary": "Cloner un asset animé avec SkeletonUtils.clone pour instancier plusieurs entités indépendantes ayant chacune leur AnimationMixer.",
+    "tags": ["clone", "skeletonutils", "multiple", "flotte"],
+    "file": "webgl_animation_multiple.js",
+    "url": "https://threejs.org/examples/#webgl_animation_multiple"
+  },
+  {
+    "id": "misc_animation_groups",
+    "title": "AnimationObjectGroup & KeyframeTracks procéduraux",
+    "category": "animation",
+    "summary": "Animer simultanément plusieurs nœuds avec THREE.AnimationObjectGroup, VectorKeyframeTrack, QuaternionKeyframeTrack et AnimationClip.",
+    "tags": ["group", "keyframetrack", "quaternion", "procedural"],
+    "file": "misc_animation_groups.js",
+    "url": "https://threejs.org/examples/#misc_animation_groups"
+  },
+  {
+    "id": "webgl_animation_walk",
+    "title": "Suivi de trajectoire (CatmullRomCurve3 + Mixer)",
+    "category": "animation",
+    "summary": "Déplacer un modèle le long d'une spline CatmullRomCurve3, orienter vers la tangente et synchroniser le timeScale de l'AnimationMixer.",
+    "tags": ["trajectoire", "curve", "tangente", "timescale"],
+    "file": "webgl_animation_walk.js",
+    "url": "https://threejs.org/examples/#webgl_animation_walk"
+  },
+  {
+    "id": "webgl_animation_procedural_pivot",
+    "title": "Pivots hiérarchiques, volets, trains & hélices (glTF 2.0 Usine)",
+    "category": "animation",
+    "summary": "Pattern exact supporté par l'assembleur glTF de l'usine : définir pivot, pistes et clés (boucle, ping_pong, bascule, ease_in/smooth) sur des pièces.",
+    "tags": ["pivot", "glTF", "volet", "helice", "train"],
+    "file": "webgl_animation_procedural_pivot.js",
+    "url": "https://threejs.org/examples/#webgl_animation_keyframes"
+  },
+  {
+    "id": "webgl_materials_pbr_textures",
+    "title": "Matériaux PBR, répétition UV et textures (MeshStandardMaterial)",
+    "category": "texture",
+    "summary": "Configurer map, normalMap, roughnessMap, emissiveMap avec RepeatWrapping, colorSpace SRGBColorSpace et transformation UV.",
+    "tags": ["pbr", "texture", "uv", "roughness", "metalness"],
+    "file": "webgl_materials_pbr_textures.js",
+    "url": "https://threejs.org/examples/#webgl_materials_physical_clearcoat"
+  }
+]

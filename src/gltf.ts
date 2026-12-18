@@ -1,0 +1,1113 @@
+// Assemblage de .glb sans dépendance : plusieurs pièces (chacune un .glb) placées dans un seul .glb, avec les réglages
+// de matière de l'atelier (couleur, métal, rugosité, émission, texture) écrits dans les matériaux glTF. Une texture posée
+// sur une pièce sans UV reçoit des UV par projection selon la normale dominante (« boîte »), en mètres : la visionneuse de
+// l'interface (web/viewer3d.js, boxUv) calcule exactement les mêmes, pour que l'aperçu et le jeu se ressemblent.
+import { extname } from "node:path";
+import { type DepthMap, depthMaps, modelColumns, projectVertices } from "../web/projection.js";
+
+export type Vec3 = [number, number, number];
+type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+export type Reglage = {
+  couleur?: string;   // #rrggbb (sRGB)
+  metal?: number;     // 0..1
+  rugosite?: number;  // 0..1
+  emission?: string;  // #rrggbb (sRGB) ; #000000 = éteint
+  texture?: string;   // image (PNG/JPEG) : couleur de base, multipliée par `couleur`
+  taille?: number;    // mètres couverts par une répétition de la texture (défaut 1)
+  decalage?: [number, number]; // glissement de la texture, en répétitions (0..1 = une case)
+  angle?: number;     // rotation de la texture, en degrés
+  projection?: boolean; // peint avec les vues de référence projetées (planche de projection de l'atelier)
+};
+
+/** Planche de projection : image et cadre de chaque vue dans l'image ([u0, v0, largeur, hauteur], 0..1). */
+export type Projection = { texture: string; vues: Record<string, number[]>; colonnes?: Record<string, number[]> };
+
+export type AnimEasing = "linear" | "smooth" | "ease_in" | "ease_out";
+export type AnimMode = "une_fois" | "boucle" | "ping_pong" | "bascule" | "parametre";
+export type AnimKeyframe = { t: number; position?: Vec3; rotation?: Vec3; echelle?: Vec3; visible?: boolean };
+export type AnimTrack = { cible: string; pivot?: Vec3; cles: AnimKeyframe[] };
+export type AnimationClip = {
+  id: string;
+  nom: string;
+  mode: AnimMode;
+  duree: number;
+  lissage: AnimEasing;
+  description?: string;
+  pistes: AnimTrack[];
+};
+export type PointAttache = { id: string; parent?: string; position: Vec3; rotation?: Vec3; role?: string };
+export type EffetForme = "cone" | "cylindre" | "sphere" | "anneau" | "plan";
+export type EffetAncre = "centre" | "base_avant" | "base_arriere" | "base_bas";
+export type EffetAnime = {
+  id: string;
+  forme: EffetForme;
+  parent?: string;
+  position: Vec3;
+  rotation?: Vec3;
+  dimensions: Vec3;
+  ancre?: EffetAncre;
+  couleur: string;
+  couleurFin?: string;
+  emission?: string;
+  opacite?: number;
+  visibleAuRepos?: boolean;
+};
+
+export function evalEasing(u: number, easing: AnimEasing): number {
+  const t = Math.max(0, Math.min(1, u));
+  if (easing === "linear") return t;
+  if (easing === "ease_in") return t * t;
+  if (easing === "ease_out") return 1 - (1 - t) * (1 - t);
+  return t * t * (3 - 2 * t);
+}
+
+export function evalTrackAt(
+  track: AnimTrack,
+  u: number,
+  easing: AnimEasing,
+  preSorted?: AnimKeyframe[],
+): { position: Vec3; rotation: Vec3; echelle: Vec3; visible: boolean } {
+  const cles = preSorted ?? [...(track.cles ?? [])].sort((a, b) => a.t - b.t);
+  if (!cles.length) return { position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1], visible: true };
+  const c = Math.max(0, Math.min(1, u));
+  let a = cles[0]!, b = cles[cles.length - 1]!;
+  if (c <= a.t) b = a;
+  else if (c >= b.t) a = b;
+  else {
+    for (let i = 0; i < cles.length - 1; i++) {
+      if (c >= cles[i]!.t && c <= cles[i + 1]!.t) { a = cles[i]!; b = cles[i + 1]!; break; }
+    }
+  }
+  const span = b.t - a.t;
+  const k = evalEasing(span > 1e-6 ? (c - a.t) / span : 0, easing);
+  const lerp3 = (v0: Vec3 | undefined, v1: Vec3 | undefined, def: Vec3): Vec3 => {
+    const p0 = v0 ?? def, p1 = v1 ?? def;
+    return [p0[0] + (p1[0] - p0[0]) * k, p0[1] + (p1[1] - p0[1]) * k, p0[2] + (p1[2] - p0[2]) * k];
+  };
+  const visible =
+    a.visible === false && b.visible === false ? false
+      : a.visible === false && c <= a.t + 0.001 ? false
+        : b.visible === false && c >= b.t - 0.001 ? false
+          : true;
+  return {
+    position: lerp3(a.position, b.position, [0, 0, 0]),
+    rotation: lerp3(a.rotation, b.rotation, [0, 0, 0]),
+    echelle: lerp3(a.echelle, b.echelle, [1, 1, 1]),
+    visible,
+  };
+}
+
+export function mulQuat(
+  a: [number, number, number, number],
+  b: [number, number, number, number],
+): [number, number, number, number] {
+  const [ax, ay, az, aw] = a;
+  const [bx, by, bz, bw] = b;
+  return [
+    aw * bx + ax * bw + ay * bz - az * by,
+    aw * by - ax * bz + ay * bw + az * bx,
+    aw * bz + ax * by - ay * bx + az * bw,
+    aw * bw - ax * bx - ay * by - az * bz,
+  ];
+}
+
+function defaultEffectAnchor(forme: EffetForme, ancre?: EffetAncre): EffetAncre {
+  if (ancre) return ancre;
+  return forme === "cone" || forme === "cylindre" ? "base_avant" : "centre";
+}
+
+export function buildEffectGeometry(ef: EffetAnime): {
+  positions: Float32Array;
+  normals: Float32Array;
+  colors: Float32Array;
+  indices: Uint16Array;
+  min: Vec3;
+  max: Vec3;
+} {
+  const [dx, dy, dz] = [
+    Math.max(0.01, ef.dimensions?.[0] ?? 0.5),
+    Math.max(0.01, ef.dimensions?.[1] ?? 0.5),
+    Math.max(0.01, ef.dimensions?.[2] ?? 1.0),
+  ];
+  const ancre = defaultEffectAnchor(ef.forme, ef.ancre);
+  const c0 = hexToLinear(ef.couleur || "#38d9ff");
+  const c1 = hexToLinear(ef.couleurFin || ef.couleur || "#38d9ff");
+  const pos: number[] = [];
+  const nrm: number[] = [];
+  const col: number[] = [];
+  const idx: number[] = [];
+
+  const pushV = (x: number, y: number, z: number, nx: number, ny: number, nz: number, t: number, a0 = 1, a1 = 0.25) => {
+    const l = Math.hypot(nx, ny, nz) || 1;
+    pos.push(x, y, z);
+    nrm.push(nx / l, ny / l, nz / l);
+    col.push(
+      c0[0] + (c1[0] - c0[0]) * t,
+      c0[1] + (c1[1] - c0[1]) * t,
+      c0[2] + (c1[2] - c0[2]) * t,
+      a0 + (a1 - a0) * t,
+    );
+  };
+
+  if (ef.forme === "cone" || ef.forme === "cylindre") {
+    const segs = 20;
+    const rings = ef.forme === "cone" ? 6 : 4;
+    const rx0 = dx * 0.5, ry0 = dy * 0.5;
+    for (let r = 0; r <= rings; r++) {
+      const t = r / rings;
+      const rad = ef.forme === "cone" ? Math.max(0.03, Math.pow(1 - t, 0.85)) : 1;
+      const rx = rx0 * rad, ry = ry0 * rad;
+      for (let s = 0; s <= segs; s++) {
+        const ang = (s / segs) * Math.PI * 2;
+        const cs = Math.cos(ang), sn = Math.sin(ang);
+        let x = cs * rx, y = sn * ry, z = 0;
+        let nx = cs, ny = sn, nz = ef.forme === "cone" ? 0.2 : 0;
+        if (ancre === "base_avant") z = -t * dz;
+        else if (ancre === "base_arriere") z = t * dz;
+        else if (ancre === "base_bas") {
+          z = sn * ry;
+          y = t * dy;
+          ny = ef.forme === "cone" ? 0.2 : 0;
+          nz = sn;
+        } else {
+          z = (0.5 - t) * dz;
+        }
+        pushV(x, y, z, nx, ny, nz, t, 1, ef.forme === "cone" ? 0.25 : 0.65);
+      }
+    }
+    const stride = segs + 1;
+    for (let r = 0; r < rings; r++) {
+      for (let s = 0; s < segs; s++) {
+        const a = r * stride + s, b = a + stride;
+        idx.push(a, a + 1, b, b, a + 1, b + 1);
+      }
+    }
+  } else if (ef.forme === "sphere") {
+    const segs = 16, rings = 10;
+    const rx = dx * 0.5, ry = dy * 0.5, rz = dz * 0.5;
+    const yOff = ancre === "base_bas" ? ry : 0;
+    const zOff = ancre === "base_avant" ? -rz : ancre === "base_arriere" ? rz : 0;
+    for (let r = 0; r <= rings; r++) {
+      const phi = (r / rings) * Math.PI;
+      const sp = Math.sin(phi), cp = Math.cos(phi);
+      for (let s = 0; s <= segs; s++) {
+        const th = (s / segs) * Math.PI * 2;
+        const nx = sp * Math.cos(th), ny = cp, nz = sp * Math.sin(th);
+        pushV(nx * rx, ny * ry + yOff, nz * rz + zOff, nx, ny, nz, r / rings, 1, 0.5);
+      }
+    }
+    const stride = segs + 1;
+    for (let r = 0; r < rings; r++) {
+      for (let s = 0; s < segs; s++) {
+        const a = r * stride + s, b = a + stride;
+        idx.push(a, b, a + 1, a + 1, b, b + 1);
+      }
+    }
+  } else if (ef.forme === "anneau") {
+    const segs = 24, tubeSegs = 10;
+    const rMaj = Math.max(dx, dy) * 0.4;
+    const rMin = Math.max(0.02, Math.min(rMaj * 0.45, dz * 0.35));
+    const zOff = ancre === "base_avant" ? -rMin : ancre === "base_arriere" ? rMin : 0;
+    for (let j = 0; j <= segs; j++) {
+      const u = (j / segs) * Math.PI * 2;
+      const cu = Math.cos(u), su = Math.sin(u);
+      for (let i = 0; i <= tubeSegs; i++) {
+        const v = (i / tubeSegs) * Math.PI * 2;
+        const cv = Math.cos(v), sv = Math.sin(v);
+        const rr = rMaj + rMin * cv;
+        pushV(rr * cu, rr * su, rMin * sv + zOff, cv * cu, cv * su, sv, 0.5 + 0.5 * sv, 1, 0.65);
+      }
+    }
+    const stride = tubeSegs + 1;
+    for (let j = 0; j < segs; j++) {
+      for (let i = 0; i < tubeSegs; i++) {
+        const a = j * stride + i, b = a + stride;
+        idx.push(a, b, a + 1, a + 1, b, b + 1);
+      }
+    }
+  } else {
+    // plan subdivisé le long de Z
+    const rows = 5;
+    const hw = dx * 0.5;
+    for (let r = 0; r <= rows; r++) {
+      const t = r / rows;
+      const z = ancre === "base_avant" ? -t * dz : ancre === "base_arriere" ? t * dz : (0.5 - t) * dz;
+      pushV(-hw, 0, z, 0, 1, 0, t, 1, 0.25);
+      pushV(hw, 0, z, 0, 1, 0, t, 1, 0.25);
+    }
+    for (let r = 0; r < rows; r++) {
+      const a = r * 2;
+      idx.push(a, a + 1, a + 2, a + 2, a + 1, a + 3);
+    }
+  }
+
+  const min: Vec3 = [Infinity, Infinity, Infinity];
+  const max: Vec3 = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < pos.length; i += 3) {
+    min[0] = Math.min(min[0], pos[i]!); min[1] = Math.min(min[1], pos[i + 1]!); min[2] = Math.min(min[2], pos[i + 2]!);
+    max[0] = Math.max(max[0], pos[i]!); max[1] = Math.max(max[1], pos[i + 1]!); max[2] = Math.max(max[2], pos[i + 2]!);
+  }
+  return {
+    positions: Float32Array.from(pos),
+    normals: Float32Array.from(nrm),
+    colors: Float32Array.from(col),
+    indices: Uint16Array.from(idx),
+    min,
+    max,
+  };
+}
+
+export function rotateVecByQuat(v: Vec3, q: [number, number, number, number]): Vec3 {
+  const [vx, vy, vz] = v;
+  const [qx, qy, qz, qw] = q;
+  const ix = qw * vx + qy * vz - qz * vy;
+  const iy = qw * vy + qz * vx - qx * vz;
+  const iz = qw * vz + qx * vy - qy * vx;
+  const iw = -qx * vx - qy * vy - qz * vz;
+  return [
+    ix * qw + iw * -qx + iy * -qz - iz * -qy,
+    iy * qw + iw * -qy + iz * -qx - ix * -qz,
+    iz * qw + iw * -qz + ix * -qy - iy * -qx,
+  ];
+}
+
+export type PiecePlacee = { nom: string; piece: string; glb: Buffer; position: Vec3; rotation: Vec3; echelle: Vec3 };
+
+const GLB_MAGIC = 0x46546c67, JSON_CHUNK = 0x4e4f534a, BIN_CHUNK = 0x004e4942;
+
+export function readGlb(buf: Buffer): { json: Json; bin: Buffer } {
+  if (buf.length < 20 || buf.readUInt32LE(0) !== GLB_MAGIC) throw new Error("pas un fichier .glb");
+  let off = 12, json: Json | null = null, bin = Buffer.alloc(0);
+  while (off + 8 <= buf.length) {
+    const len = buf.readUInt32LE(off), type = buf.readUInt32LE(off + 4);
+    const data = buf.subarray(off + 8, off + 8 + len);
+    if (type === JSON_CHUNK) json = JSON.parse(data.toString("utf8"));
+    else if (type === BIN_CHUNK) bin = Buffer.from(data);
+    off += 8 + len;
+  }
+  if (!json) throw new Error(".glb sans JSON");
+  return { json, bin };
+}
+
+export function writeGlb(json: Json, bin: Buffer): Buffer {
+  const pad = (b: Buffer, fill: number) => (b.length % 4 ? Buffer.concat([b, Buffer.alloc(4 - (b.length % 4), fill)]) : b);
+  if (bin.length) json.buffers = [{ byteLength: pad(bin, 0).length }];
+  else delete json.buffers;
+  const j = pad(Buffer.from(JSON.stringify(json), "utf8"), 0x20);
+  const b = bin.length ? pad(bin, 0) : null;
+  const total = 12 + 8 + j.length + (b ? 8 + b.length : 0);
+  const head = Buffer.alloc(12);
+  head.writeUInt32LE(GLB_MAGIC, 0); head.writeUInt32LE(2, 4); head.writeUInt32LE(total, 8);
+  const chunk = (type: number, data: Buffer) => { const h = Buffer.alloc(8); h.writeUInt32LE(data.length, 0); h.writeUInt32LE(type, 4); return [h, data]; };
+  return Buffer.concat([head, ...chunk(JSON_CHUNK, j), ...(b ? chunk(BIN_CHUNK, b) : [])]);
+}
+
+/** Noms des matériaux d'un .glb (dans l'ordre). */
+export function glbMaterials(buf: Buffer): string[] {
+  return (readGlb(buf).json.materials ?? []).map((m: Json, i: number) => m.name || `materiau_${i}`);
+}
+
+/** #rrggbb sRGB → composantes linéaires (glTF stocke les facteurs de couleur en linéaire). */
+export function hexToLinear(hex: string): Vec3 {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m) throw new Error(`couleur invalide : ${hex} (attendu #rrggbb)`);
+  const n = parseInt(m[1]!, 16);
+  const lin = (c: number) => { const s = c / 255; return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
+  return [lin((n >> 16) & 255), lin((n >> 8) & 255), lin(n & 255)];
+}
+
+/** Quaternion d'Euler en degrés, ordre XYZ (celui de three.js et de l'interface). */
+export function quatXYZ([x, y, z]: Vec3): [number, number, number, number] {
+  const r = Math.PI / 360;
+  const c1 = Math.cos(x * r), c2 = Math.cos(y * r), c3 = Math.cos(z * r);
+  const s1 = Math.sin(x * r), s2 = Math.sin(y * r), s3 = Math.sin(z * r);
+  return [s1 * c2 * c3 + c1 * s2 * s3, c1 * s2 * c3 - s1 * c2 * s3, c1 * c2 * s3 + s1 * s2 * c3, c1 * c2 * c3 - s1 * s2 * s3];
+}
+
+/**
+ * Place la texture : uv' = R(angle)·uv / taille + decalage, soit exactement Matrix3.setUvTransform de three.js
+ * (centre 0) qu'utilise l'aperçu de l'interface avec offset = decalage, repeat = 1/taille, rotation = angle.
+ */
+export function transformUv(uv: Float32Array, r: Pick<Reglage, "taille" | "decalage" | "angle">): Float32Array {
+  const k = 1 / (r.taille && r.taille > 0 ? r.taille : 1), a = ((r.angle ?? 0) * Math.PI) / 180;
+  const c = Math.cos(a), s = Math.sin(a), [tx, ty] = r.decalage ?? [0, 0];
+  const out = new Float32Array(uv.length);
+  for (let i = 0; i < uv.length; i += 2) {
+    const u = uv[i]!, v = uv[i + 1]!;
+    out[i] = k * c * u + k * s * v + tx;
+    out[i + 1] = -k * s * u + k * c * v + ty;
+  }
+  return out;
+}
+
+/** UV « boîte » : projection selon l'axe dominant de la normale, 1 répétition = `taille` mètres. Même calcul que boxUv (web). */
+export function boxUv(pos: Float32Array, nrm: Float32Array | null, taille: number): Float32Array {
+  const n = pos.length / 3, uv = new Float32Array(n * 2), k = 1 / (taille > 0 ? taille : 1);
+  for (let i = 0; i < n; i++) {
+    const x = pos[3 * i]!, y = pos[3 * i + 1]!, z = pos[3 * i + 2]!;
+    const ax = nrm ? Math.abs(nrm[3 * i]!) : 0, ay = nrm ? Math.abs(nrm[3 * i + 1]!) : 1, az = nrm ? Math.abs(nrm[3 * i + 2]!) : 0;
+    let u: number, v: number;
+    if (ax >= ay && ax >= az) { u = z; v = -y; } else if (ay >= az) { u = x; v = z; } else { u = x; v = -y; }
+    uv[2 * i] = u * k; uv[2 * i + 1] = v * k;
+  }
+  return uv;
+}
+
+const COMPS: Record<string, number> = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 };
+
+/** Lit un accesseur flottant (VEC3 attendu) d'un glTF fusionné. */
+export type Mat4 = number[]; // colonne par colonne, comme glTF
+
+const IDENT: Mat4 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+export function mul(a: Mat4, b: Mat4): Mat4 {
+  const o = new Array<number>(16).fill(0);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) o[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k];
+  return o;
+}
+
+export function trs(t: number[] = [0, 0, 0], q: number[] = [0, 0, 0, 1], sc: number[] = [1, 1, 1]): Mat4 {
+  const [x, y, z, w] = q;
+  const r = [
+    1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w),
+    2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+    2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y),
+  ];
+  return [r[0] * sc[0], r[1] * sc[0], r[2] * sc[0], 0, r[3] * sc[1], r[4] * sc[1], r[5] * sc[1], 0, r[6] * sc[2], r[7] * sc[2], r[8] * sc[2], 0, t[0], t[1], t[2], 1];
+}
+
+const nodeMatrix = (n: Json): Mat4 => (Array.isArray(n.matrix) && n.matrix.length === 16 ? n.matrix : trs(n.translation, n.rotation, n.scale));
+
+/** Matrice monde de chaque maillage d'une pièce (premier nœud qui l'utilise), sous la matrice `root`. */
+export function meshMatrices(g: Json, root: Mat4): Map<number, Mat4> {
+  const out = new Map<number, Mat4>();
+  const visit = (i: number, parent: Mat4, depth: number) => {
+    const n = g.nodes?.[i];
+    if (!n || depth > 64) return;
+    const m = mul(parent, nodeMatrix(n));
+    if (n.mesh !== undefined && !out.has(n.mesh)) out.set(n.mesh, m);
+    for (const c of n.children ?? []) visit(c, m, depth + 1);
+  };
+  for (const r of g.scenes?.[g.scene ?? 0]?.nodes ?? []) visit(r, root, 0);
+  return out;
+}
+
+/** Inverse transposée de la partie 3 × 3 (pour les normales, miroirs compris). */
+export function normalMatrix(m: Mat4): number[] {
+  const [a, b, c, d, e, f, g, h, i] = [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]];
+  const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+  const det = a * A + b * B + c * C || 1;
+  // cofacteurs / det = inverse transposée, colonne par colonne
+  return [A / det, B / det, C / det, -(b * i - c * h) / det, (a * i - c * g) / det, -(a * h - b * g) / det, (b * f - c * e) / det, -(a * f - c * d) / det, (a * e - b * d) / det];
+}
+
+export type GlbStats = { triangles: number; vertices: number; bytes: number; materials: number };
+
+/** Compte les triangles, sommets, matériaux et octets d'un .glb (en tenant compte des instances de nœuds). */
+export function glbStats(buf: Buffer): GlbStats {
+  const { json } = readGlb(buf);
+  const meshCounts = ((json.meshes ?? []) as { primitives?: { attributes?: Record<string, number>; mode?: number; indices?: number }[] }[]).map((mesh) => {
+    let tris = 0, verts = 0;
+    for (const pr of mesh.primitives ?? []) {
+      const pos = pr.attributes?.POSITION !== undefined ? json.accessors?.[pr.attributes.POSITION] : null;
+      const vCount = pos?.count ?? 0;
+      verts += vCount;
+      const mode = pr.mode ?? 4;
+      if (mode === 4) {
+        const idx = pr.indices !== undefined ? json.accessors?.[pr.indices] : null;
+        tris += Math.floor((idx?.count ?? vCount) / 3);
+      }
+    }
+    return { tris, verts };
+  });
+  let triangles = 0, vertices = 0;
+  const instanced = ((json.nodes ?? []) as { mesh?: number | null }[]).filter((n) => n.mesh !== undefined && n.mesh !== null);
+  if (instanced.length) {
+    for (const n of instanced) {
+      const mc = meshCounts[n.mesh!];
+      if (mc) { triangles += mc.tris; vertices += mc.verts; }
+    }
+  } else {
+    for (const mc of meshCounts) { triangles += mc.tris; vertices += mc.verts; }
+  }
+  return { triangles, vertices, bytes: buf.length, materials: (json.materials ?? []).length };
+}
+
+export type GlbAnimSummary = {
+  name: string;
+  duration: number;
+  channels: number;
+  movingChannels: number;
+  maxTranslationDelta: number;
+  maxRotationDeg: number;
+  maxScaleDelta: number;
+};
+
+/** Inspecte les animations glTF 2.0 d'un .glb et mesure les variations réelles de chaque canal. */
+export function glbAnimationSummary(buf: Buffer): GlbAnimSummary[] {
+  const { json, bin } = readGlb(buf);
+  const out: GlbAnimSummary[] = [];
+  for (const [ai, anim] of (json.animations ?? []).entries()) {
+    let duration = 0;
+    let movingChannels = 0;
+    let maxTranslationDelta = 0;
+    let maxRotationDeg = 0;
+    let maxScaleDelta = 0;
+    for (const ch of anim.channels ?? []) {
+      const smp = anim.samplers?.[ch.sampler];
+      if (!smp) continue;
+      const inVals = readFloats(json, bin, smp.input);
+      if (inVals?.length) duration = Math.max(duration, inVals[inVals.length - 1] ?? 0);
+      const vals = readFloats(json, bin, smp.output);
+      if (!vals?.length) continue;
+      const path = ch.target?.path;
+      const stride = path === "rotation" ? 4 : 3;
+      const n = Math.floor(vals.length / stride);
+      if (n < 2) continue;
+      if (path === "rotation") {
+        const q0 = [vals[0]!, vals[1]!, vals[2]!, vals[3]!];
+        let maxAng = 0;
+        for (let k = 1; k < n; k++) {
+          const dot = Math.min(1, Math.abs(q0[0] * vals[k * 4]! + q0[1] * vals[k * 4 + 1]! + q0[2] * vals[k * 4 + 2]! + q0[3] * vals[k * 4 + 3]!));
+          const deg = (2 * Math.acos(dot) * 180) / Math.PI;
+          if (deg > maxAng) maxAng = deg;
+        }
+        if (maxAng > 0.05) movingChannels++;
+        if (maxAng > maxRotationDeg) maxRotationDeg = maxAng;
+      } else {
+        let maxD = 0;
+        for (let c = 0; c < stride; c++) {
+          let lo = vals[c]!, hi = vals[c]!;
+          for (let k = 1; k < n; k++) {
+            const v = vals[k * stride + c]!;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+          }
+          if (hi - lo > maxD) maxD = hi - lo;
+        }
+        if (maxD > 1e-4) movingChannels++;
+        if (path === "translation" && maxD > maxTranslationDelta) maxTranslationDelta = maxD;
+        if (path === "scale" && maxD > maxScaleDelta) maxScaleDelta = maxD;
+      }
+    }
+    out.push({
+      name: anim.name || `clip_${ai}`,
+      duration,
+      channels: (anim.channels ?? []).length,
+      movingChannels,
+      maxTranslationDelta,
+      maxRotationDeg,
+      maxScaleDelta,
+    });
+  }
+  return out;
+}
+
+/** Inverse d'une matrice 4×4 (colonne par colonne). Lève une erreur si la matrice est singulière. */
+export function invMat4(m: Mat4): Mat4 {
+  const [m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32, m03, m13, m23, m33] = m;
+  const b00 = m00 * m11 - m10 * m01, b01 = m00 * m21 - m20 * m01, b02 = m00 * m31 - m30 * m01;
+  const b03 = m10 * m21 - m20 * m11, b04 = m10 * m31 - m30 * m11, b05 = m20 * m31 - m30 * m21;
+  const b06 = m02 * m13 - m12 * m03, b07 = m02 * m23 - m22 * m03, b08 = m02 * m33 - m32 * m03;
+  const b09 = m12 * m23 - m22 * m13, b10 = m12 * m33 - m32 * m13, b11 = m22 * m33 - m32 * m23;
+  const det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) throw new Error("Transformation non inversible (échelle nulle).");
+  const inv = 1 / det;
+  return [
+    (m11 * b11 - m21 * b10 + m31 * b09) * inv, (-m10 * b11 + m20 * b10 - m30 * b09) * inv,
+    (m13 * b05 - m23 * b04 + m33 * b03) * inv, (-m12 * b05 + m22 * b04 - m32 * b03) * inv,
+    (-m01 * b11 + m21 * b08 - m31 * b07) * inv, (m00 * b11 - m20 * b08 + m30 * b07) * inv,
+    (-m03 * b05 + m23 * b02 - m33 * b01) * inv, (m02 * b05 - m22 * b02 + m32 * b01) * inv,
+    (m01 * b10 - m11 * b08 + m31 * b06) * inv, (-m00 * b10 + m10 * b08 - m30 * b06) * inv,
+    (m03 * b04 - m13 * b02 + m33 * b00) * inv, (-m02 * b04 + m12 * b02 - m32 * b00) * inv,
+    (-m01 * b09 + m11 * b07 - m21 * b06) * inv, (m00 * b09 - m10 * b07 + m20 * b06) * inv,
+    (-m03 * b03 + m13 * b01 - m23 * b00) * inv, (m02 * b03 - m12 * b01 + m22 * b00) * inv,
+  ];
+}
+
+const det3 = (m: Mat4) =>
+  m[0]! * (m[5]! * m[10]! - m[6]! * m[9]!) -
+  m[4]! * (m[1]! * m[10]! - m[2]! * m[9]!) +
+  m[8]! * (m[1]! * m[6]! - m[2]! * m[5]!);
+
+/**
+ * Fige une transformation 4×4 dans les sommets et normales d'un .glb (nœuds remis à l'identité).
+ * Si le déterminant 3×3 est négatif (miroir), inverse aussi le sens d'enroulement des triangles.
+ */
+export function bakeGlbTransform(buf: Buffer, mat: Mat4): Buffer {
+  const { json, bin } = readGlb(buf);
+  const g: Json = JSON.parse(JSON.stringify(json));
+  const chunks: Buffer[] = [Buffer.from(bin)];
+  let binLen = bin.length;
+  const pushBin = (b: Buffer, target?: number): number => {
+    const pad = (4 - (binLen % 4)) % 4;
+    if (pad) { chunks.push(Buffer.alloc(pad)); binLen += pad; }
+    const at = binLen;
+    chunks.push(b); binLen += b.length;
+    g.bufferViews ??= [];
+    g.bufferViews.push(target ? { buffer: 0, byteOffset: at, byteLength: b.length, target } : { buffer: 0, byteOffset: at, byteLength: b.length });
+    return g.bufferViews.length - 1;
+  };
+  const mats = meshMatrices(g, mat);
+  for (const [mi, mesh] of (g.meshes ?? []).entries()) {
+    const m = mats.get(mi) ?? mat;
+    const n3 = normalMatrix(m);
+    const flip = det3(m) < 0;
+    for (const pr of mesh.primitives ?? []) {
+      const posIdx = pr.attributes?.POSITION;
+      if (posIdx === undefined) continue;
+      const curBin = Buffer.concat(chunks);
+      const pos = readFloats(g, curBin, posIdx);
+      if (!pos) throw new Error("Attribut POSITION non flottant (non pris en charge pour la fusion).");
+      const count = pos.length / 3;
+      const outPos = new Float32Array(pos.length);
+      const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+      for (let i = 0; i < count; i++) {
+        const x = pos[3 * i]!, y = pos[3 * i + 1]!, z = pos[3 * i + 2]!;
+        const wx = m[0]! * x + m[4]! * y + m[8]! * z + m[12]!;
+        const wy = m[1]! * x + m[5]! * y + m[9]! * z + m[13]!;
+        const wz = m[2]! * x + m[6]! * y + m[10]! * z + m[14]!;
+        outPos[3 * i] = wx; outPos[3 * i + 1] = wy; outPos[3 * i + 2] = wz;
+        if (wx < min[0]!) min[0] = wx; if (wy < min[1]!) min[1] = wy; if (wz < min[2]!) min[2] = wz;
+        if (wx > max[0]!) max[0] = wx; if (wy > max[1]!) max[1] = wy; if (wz > max[2]!) max[2] = wz;
+      }
+      let outNrm: Float32Array | null = null;
+      const nrmIdx = pr.attributes?.NORMAL;
+      if (nrmIdx !== undefined) {
+        const nrm = readFloats(g, curBin, nrmIdx);
+        if (nrm) {
+          outNrm = new Float32Array(nrm.length);
+          for (let i = 0; i < nrm.length / 3; i++) {
+            const a = nrm[3 * i]!, b = nrm[3 * i + 1]!, c = nrm[3 * i + 2]!;
+            const nx = n3[0]! * a + n3[3]! * b + n3[6]! * c;
+            const ny = n3[1]! * a + n3[4]! * b + n3[7]! * c;
+            const nz = n3[2]! * a + n3[5]! * b + n3[8]! * c;
+            const l = Math.hypot(nx, ny, nz) || 1;
+            outNrm[3 * i] = nx / l; outNrm[3 * i + 1] = ny / l; outNrm[3 * i + 2] = nz / l;
+          }
+        }
+      }
+      if (flip && (pr.mode ?? 4) === 4) {
+        if (pr.indices !== undefined) {
+          const idx = readIndices(g, curBin, pr.indices, count);
+          for (let i = 0; i + 2 < idx.length; i += 3) { const tmp = idx[i + 1]!; idx[i + 1] = idx[i + 2]!; idx[i + 2] = tmp; }
+          const idxBuf = Buffer.from(idx.buffer, idx.byteOffset, idx.byteLength);
+          const bv = pushBin(idxBuf, 34963);
+          g.accessors.push({ bufferView: bv, componentType: 5125, count: idx.length, type: "SCALAR" });
+          pr.indices = g.accessors.length - 1;
+        } else {
+          const idx = new Uint32Array(count);
+          for (let i = 0; i < count; i++) idx[i] = i;
+          for (let i = 0; i + 2 < count; i += 3) { const tmp = idx[i + 1]!; idx[i + 1] = idx[i + 2]!; idx[i + 2] = tmp; }
+          const idxBuf = Buffer.from(idx.buffer, idx.byteOffset, idx.byteLength);
+          const bv = pushBin(idxBuf, 34963);
+          g.accessors.push({ bufferView: bv, componentType: 5125, count: idx.length, type: "SCALAR" });
+          pr.indices = g.accessors.length - 1;
+        }
+      }
+      const posBv = pushBin(Buffer.from(outPos.buffer, outPos.byteOffset, outPos.byteLength), 34962);
+      g.accessors.push({ bufferView: posBv, componentType: 5126, count, type: "VEC3", min, max });
+      pr.attributes.POSITION = g.accessors.length - 1;
+      if (outNrm) {
+        const nrmBv = pushBin(Buffer.from(outNrm.buffer, outNrm.byteOffset, outNrm.byteLength), 34962);
+        g.accessors.push({ bufferView: nrmBv, componentType: 5126, count: outNrm.length / 3, type: "VEC3" });
+        pr.attributes.NORMAL = g.accessors.length - 1;
+      }
+    }
+  }
+  for (const n of g.nodes ?? []) { delete n.translation; delete n.rotation; delete n.scale; delete n.matrix; }
+  return writeGlb(g, Buffer.concat(chunks));
+}
+
+/** Boîte englobante (repère de l'assemblage) des pièces placées : coins des bornes de chaque maillage transformés. */
+export function assemblyBox(parts: Pick<PiecePlacee, "glb" | "position" | "rotation" | "echelle">[]): { min: Vec3; max: Vec3 } {
+  const box = { min: [Infinity, Infinity, Infinity] as Vec3, max: [-Infinity, -Infinity, -Infinity] as Vec3 };
+  for (const p of parts) {
+    const { json: g } = readGlb(p.glb);
+    for (const [mi, m] of meshMatrices(g, trs(p.position, quatXYZ(p.rotation), p.echelle))) {
+      for (const pr of g.meshes?.[mi]?.primitives ?? []) {
+        const acc = g.accessors?.[pr.attributes?.POSITION];
+        if (!acc?.min || !acc?.max) continue;
+        for (let k = 0; k < 8; k++) {
+          const c = [k & 1 ? acc.max[0] : acc.min[0], k & 2 ? acc.max[1] : acc.min[1], k & 4 ? acc.max[2] : acc.min[2]];
+          for (let a = 0; a < 3; a++) {
+            const w = m[a] * c[0] + m[4 + a] * c[1] + m[8 + a] * c[2] + m[12 + a];
+            box.min[a] = Math.min(box.min[a], w); box.max[a] = Math.max(box.max[a], w);
+          }
+        }
+      }
+    }
+  }
+  if (!Number.isFinite(box.min[0])) return { min: [0, 0, 0], max: [1, 1, 1] };
+  return box;
+}
+
+/**
+ * UV de projection des vues de référence (web/projection.js, le même calcul que la visionneuse) pour des sommets
+ * locaux `pos`/`nrm` sous la matrice monde `m`. `maps` : cartes de profondeur de l'assemblage (occlusion).
+ */
+export function projectUv(pos: Float32Array, nrm: Float32Array | null, m: Mat4, box: { min: Vec3; max: Vec3 }, vues: Record<string, number[]>, maps?: Record<string, DepthMap> | null, colonnes?: Record<string, number[]> | null): Float32Array {
+  const n3 = normalMatrix(m);
+  const wp = new Float32Array(pos.length), wn = nrm ? new Float32Array(nrm.length) : null;
+  for (let i = 0; i < pos.length / 3; i++) {
+    const px = pos[i * 3]!, py = pos[i * 3 + 1]!, pz = pos[i * 3 + 2]!;
+    wp[i * 3] = m[0]! * px + m[4]! * py + m[8]! * pz + m[12]!;
+    wp[i * 3 + 1] = m[1]! * px + m[5]! * py + m[9]! * pz + m[13]!;
+    wp[i * 3 + 2] = m[2]! * px + m[6]! * py + m[10]! * pz + m[14]!;
+    if (nrm && wn) {
+      const a = nrm[i * 3]!, b = nrm[i * 3 + 1]!, c = nrm[i * 3 + 2]!;
+      const x = n3[0]! * a + n3[3]! * b + n3[6]! * c, y = n3[1]! * a + n3[4]! * b + n3[7]! * c, z = n3[2]! * a + n3[5]! * b + n3[8]! * c;
+      const l = Math.hypot(x, y, z) || 1;
+      wn[i * 3] = x / l; wn[i * 3 + 1] = y / l; wn[i * 3 + 2] = z / l;
+    }
+  }
+  return projectVertices(wp, wn, box, vues, maps, colonnes);
+}
+
+function readIndices(json: Json, bin: Buffer, index: number | undefined, count: number): Uint32Array {
+  if (index === undefined) return Uint32Array.from({ length: count }, (_, i) => i);
+  const acc = json.accessors[index];
+  const bv = json.bufferViews[acc.bufferView];
+  const base = (bv.byteOffset ?? 0) + (acc.byteOffset ?? 0);
+  const out = new Uint32Array(acc.count);
+  for (let i = 0; i < acc.count; i++) out[i] = acc.componentType === 5125 ? bin.readUInt32LE(base + i * 4) : acc.componentType === 5123 ? bin.readUInt16LE(base + i * 2) : bin.readUInt8(base + i);
+  return out;
+}
+
+/** Triangles (positions monde, 9 nombres chacun) de toutes les pièces placées : les occultants de la projection. */
+export function assemblyTriangles(parts: Pick<PiecePlacee, "glb" | "position" | "rotation" | "echelle">[]): Float32Array {
+  const out: number[] = [];
+  for (const p of parts) {
+    const { json: g, bin } = readGlb(p.glb);
+    for (const [mi, m] of meshMatrices(g, trs(p.position, quatXYZ(p.rotation), p.echelle))) {
+      for (const pr of g.meshes?.[mi]?.primitives ?? []) {
+        if ((pr.mode ?? 4) !== 4 || pr.attributes?.POSITION === undefined) continue;
+        const pos = readFloats(g, bin, pr.attributes.POSITION);
+        if (!pos) continue;
+        const idx = readIndices(g, bin, pr.indices, pos.length / 3);
+        for (const i of idx) {
+          const x = pos[i * 3]!, y = pos[i * 3 + 1]!, z = pos[i * 3 + 2]!;
+          out.push(m[0]! * x + m[4]! * y + m[8]! * z + m[12]!, m[1]! * x + m[5]! * y + m[9]! * z + m[13]!, m[2]! * x + m[6]! * y + m[10]! * z + m[14]!);
+        }
+      }
+    }
+  }
+  return Float32Array.from(out);
+}
+
+function readFloats(json: Json, bin: Buffer, index: number): Float32Array | null {
+  const acc = json.accessors?.[index];
+  if (!acc || acc.componentType !== 5126 || acc.bufferView === undefined || acc.sparse) return null;
+  const bv = json.bufferViews[acc.bufferView];
+  const comps = COMPS[acc.type] ?? 1, stride = bv.byteStride || comps * 4, base = (bv.byteOffset ?? 0) + (acc.byteOffset ?? 0);
+  const out = new Float32Array(acc.count * comps);
+  for (let i = 0; i < acc.count; i++) for (let c = 0; c < comps; c++) out[i * comps + c] = bin.readFloatLE(base + i * stride + c * 4);
+  return out;
+}
+
+const TEX_KEYS = ["baseColorTexture", "metallicRoughnessTexture"] as const;
+const MAT_TEX_KEYS = ["normalTexture", "occlusionTexture", "emissiveTexture"] as const;
+
+/**
+ * Fusionne les pièces placées en un seul .glb. `reglage(piece, materiau)` donne les réglages d'un matériau ;
+ * `lireTexture(chemin)` lit une image de texture. Chaque placement devient un nœud (nom, position, rotation, échelle)
+ * parent des nœuds de sa pièce ; les matériaux sont propres à chaque pièce (nom « piece/materiau »).
+ */
+export function assembleGlb(
+  parts: PiecePlacee[],
+  reglage: (piece: string, materiau: string) => Reglage | undefined,
+  lireTexture: (chemin: string) => Buffer,
+  projection?: Projection,
+  sortie?: { colonnesModele?: Record<string, number[]> },
+  animOpts?: { animations?: AnimationClip[]; points?: PointAttache[]; effets?: EffetAnime[] },
+): Buffer {
+  const out: Json = {
+    asset: { version: "2.0", generator: "usine · atelier d'assets" },
+    scene: 0, scenes: [{ name: "assemblage", nodes: [] as number[] }],
+    nodes: [], meshes: [], accessors: [], bufferViews: [], materials: [], textures: [], images: [], samplers: [],
+    animations: [],
+  };
+  const animations = animOpts?.animations ?? [];
+  const points = animOpts?.points ?? [];
+  const effets = animOpts?.effets ?? [];
+  const trackPivotByTarget = new Map<string, Vec3>();
+  const animatedTargets = new Set<string>();
+  for (const clip of animations) {
+    for (const tr of clip.pistes ?? []) {
+      animatedTargets.add(tr.cible);
+      if (tr.pivot && !trackPivotByTarget.has(tr.cible)) trackPivotByTarget.set(tr.cible, tr.pivot);
+    }
+  }
+  const parentedTargets = new Set<string>([
+    ...points.map((pt) => pt.parent).filter((p): p is string => !!p),
+    ...effets.map((ef) => ef.parent).filter((p): p is string => !!p),
+  ]);
+  const placementNodes = new Map<string, { nodeIdx: number; pivot: Vec3 }>();
+  const chunks: Buffer[] = [];
+  let binLen = 0;
+  const pushBin = (b: Buffer) => {
+    const pad = (4 - (binLen % 4)) % 4;
+    if (pad) { chunks.push(Buffer.alloc(pad)); binLen += pad; }
+    const at = binLen;
+    chunks.push(b); binLen += b.length;
+    return at;
+  };
+  const used = new Set<string>(), required = new Set<string>();
+  // Matériaux d'une même pièce partagés entre ses placements (un seul exemplaire par pièce).
+  const matsOfPiece = new Map<string, Map<number, number>>();
+  const texCache = new Map<string, number>();
+  let repeatSampler = -1;
+
+  let clampSampler = -1;
+  // Boîte englobante de tout l'assemblage (repère du .glb fusionné), pour la projection des vues de référence.
+  const box = projection ? assemblyBox(parts) : { min: [0, 0, 0] as Vec3, max: [1, 1, 1] as Vec3 };
+  const maps = projection ? depthMaps(assemblyTriangles(parts), box) : null;
+  // Étendues du modèle assemblé par colonne : la visionneuse cale l'image exactement comme ici, même sur une pièce seule.
+  if (maps && sortie) sortie.colonnesModele = Object.fromEntries(Object.entries(maps).map(([v, m]) => [v, Array.from(modelColumns(m), (x) => Math.round(x * 10000) / 10000)]));
+
+  const addTexture = (chemin: string, clamp = false) => {
+    const key = `${clamp ? "clamp:" : ""}${chemin}`;
+    const hit = texCache.get(key);
+    if (hit !== undefined) return hit;
+    const data = lireTexture(chemin);
+    const ext = extname(chemin).toLowerCase();
+    const mimeType = ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : ext === ".png" ? "image/png" : null;
+    if (!mimeType) throw new Error(`texture ${chemin} : PNG ou JPEG attendu`);
+    const at = pushBin(data);
+    out.bufferViews.push({ buffer: 0, byteOffset: at, byteLength: data.length });
+    out.images.push({ name: chemin.split("/").pop(), mimeType, bufferView: out.bufferViews.length - 1 });
+    if (clamp) {
+      if (clampSampler < 0) { out.samplers.push({ magFilter: 9729, minFilter: 9987, wrapS: 33071, wrapT: 33071 }); clampSampler = out.samplers.length - 1; }
+    } else if (repeatSampler < 0) { out.samplers.push({ magFilter: 9729, minFilter: 9987, wrapS: 10497, wrapT: 10497 }); repeatSampler = out.samplers.length - 1; }
+    out.textures.push({ sampler: clamp ? clampSampler : repeatSampler, source: out.images.length - 1 });
+    texCache.set(key, out.textures.length - 1);
+    return out.textures.length - 1;
+  };
+
+  for (const p of parts) {
+    const { json: g, bin } = readGlb(p.glb);
+    for (const e of g.extensionsUsed ?? []) used.add(e);
+    for (const e of g.extensionsRequired ?? []) required.add(e);
+    const binAt = pushBin(bin);
+    const bvOff = out.bufferViews.length, accOff = out.accessors.length, imgOff = out.images.length;
+    const smpOff = out.samplers.length, texOff = out.textures.length, meshOff = out.meshes.length, nodeOff = out.nodes.length;
+    for (const bv of g.bufferViews ?? []) out.bufferViews.push({ ...bv, buffer: 0, byteOffset: (bv.byteOffset ?? 0) + binAt });
+    for (const a of g.accessors ?? []) {
+      const c: Json = { ...a };
+      if (c.bufferView !== undefined) c.bufferView += bvOff;
+      if (c.sparse) c.sparse = { ...c.sparse, indices: { ...c.sparse.indices, bufferView: c.sparse.indices.bufferView + bvOff }, values: { ...c.sparse.values, bufferView: c.sparse.values.bufferView + bvOff } };
+      out.accessors.push(c);
+    }
+    for (const im of g.images ?? []) out.images.push(im.bufferView !== undefined ? { ...im, bufferView: im.bufferView + bvOff } : { ...im });
+    for (const s of g.samplers ?? []) out.samplers.push({ ...s });
+    for (const t of g.textures ?? []) out.textures.push({ ...t, ...(t.source !== undefined ? { source: t.source + imgOff } : {}), ...(t.sampler !== undefined ? { sampler: t.sampler + smpOff } : {}) });
+
+    // Matériaux de la pièce : une fois par pièce, avec ses réglages.
+    let matMap = matsOfPiece.get(p.piece);
+    const textured = new Map<number, Reglage>(); // matériau (index de sortie) → réglages de sa texture
+    if (!matMap) {
+      matMap = new Map();
+      (g.materials ?? []).forEach((m: Json, i: number) => {
+        const name = m.name || `materiau_${i}`;
+        const c: Json = JSON.parse(JSON.stringify(m));
+        c.name = `${p.piece}/${name}`;
+        const pbr = (c.pbrMetallicRoughness ??= {});
+        for (const k of TEX_KEYS) if (pbr[k]) pbr[k].index += texOff;
+        for (const k of MAT_TEX_KEYS) if (c[k]) c[k].index += texOff;
+        const r0 = reglage(p.piece, name);
+        const r = r0?.projection && !projection ? { ...r0, projection: false } : r0;
+        if (r) {
+          const alpha = pbr.baseColorFactor?.[3] ?? 1;
+          if (r.couleur) pbr.baseColorFactor = [...hexToLinear(r.couleur), alpha];
+          else if (r.texture || r.projection) pbr.baseColorFactor = [1, 1, 1, alpha];
+          if (r.metal !== undefined) pbr.metallicFactor = r.metal;
+          if (r.rugosite !== undefined) pbr.roughnessFactor = r.rugosite;
+          if (r.emission) c.emissiveFactor = hexToLinear(r.emission);
+          if (r.projection && projection) pbr.baseColorTexture = { index: addTexture(projection.texture, true), texCoord: 0 };
+          else if (r.texture) pbr.baseColorTexture = { index: addTexture(r.texture), texCoord: 0 };
+        }
+        out.materials.push(c);
+        matMap!.set(i, out.materials.length - 1);
+        if (r?.texture || r?.projection) textured.set(out.materials.length - 1, r);
+      });
+      matsOfPiece.set(p.piece, matMap);
+    } else {
+      // Placement suivant de la même pièce : mêmes matériaux ; les UV générées le sont à nouveau pour ses maillages.
+      (g.materials ?? []).forEach((m: Json, i: number) => {
+        const r = reglage(p.piece, m.name || `materiau_${i}`);
+        if (r?.texture || (r?.projection && projection)) textured.set(matMap!.get(i)!, r);
+      });
+    }
+
+    const worldOf = projection ? meshMatrices(g, trs(p.position, quatXYZ(p.rotation), p.echelle)) : null;
+    for (const [mi, mesh] of (g.meshes ?? []).entries()) {
+      const c: Json = { ...mesh, primitives: [] };
+      for (const pr of mesh.primitives ?? []) {
+        const q: Json = { ...pr, attributes: {} };
+        for (const [k, v] of Object.entries(pr.attributes ?? {})) q.attributes[k] = (v as number) + accOff;
+        if (pr.indices !== undefined) q.indices = pr.indices + accOff;
+        if (pr.material !== undefined) q.material = matMap.get(pr.material);
+        if (pr.targets) q.targets = pr.targets.map((t: Json) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, (v as number) + accOff])));
+        // Texture posée par l'atelier : UV de base (celles du modèle, sinon projection « boîte » en mètres), puis
+        // taille, angle et décalage appliqués et écrits dans un nouvel accesseur.
+        const reg = q.material !== undefined ? textured.get(q.material) : undefined;
+        if (reg?.projection && projection && q.attributes.POSITION !== undefined) {
+          const merged = Buffer.concat(chunks);
+          const pos = readFloats(out, merged, q.attributes.POSITION);
+          const nrm = q.attributes.NORMAL !== undefined ? readFloats(out, merged, q.attributes.NORMAL) : null;
+          if (pos) {
+            const uv = projectUv(pos, nrm, worldOf?.get(mi) ?? IDENT, box, projection.vues, maps, projection.colonnes);
+            const at = pushBin(Buffer.from(uv.buffer, uv.byteOffset, uv.byteLength));
+            out.bufferViews.push({ buffer: 0, byteOffset: at, byteLength: uv.byteLength, target: 34962 });
+            out.accessors.push({ bufferView: out.bufferViews.length - 1, componentType: 5126, count: uv.length / 2, type: "VEC2" });
+            q.attributes.TEXCOORD_0 = out.accessors.length - 1;
+          }
+        } else if (reg && q.attributes.POSITION !== undefined) {
+          const merged = Buffer.concat(chunks);
+          const native = q.attributes.TEXCOORD_0 !== undefined ? readFloats(out, merged, q.attributes.TEXCOORD_0) : null;
+          const pos = native ? null : readFloats(out, merged, q.attributes.POSITION);
+          const nrm = !native && q.attributes.NORMAL !== undefined ? readFloats(out, merged, q.attributes.NORMAL) : null;
+          const base = native ?? (pos ? boxUv(pos, nrm, 1) : null);
+          if (base) {
+            const uv = transformUv(base, reg);
+            const at = pushBin(Buffer.from(uv.buffer, uv.byteOffset, uv.byteLength));
+            out.bufferViews.push({ buffer: 0, byteOffset: at, byteLength: uv.byteLength, target: 34962 });
+            out.accessors.push({ bufferView: out.bufferViews.length - 1, componentType: 5126, count: uv.length / 2, type: "VEC2" });
+            q.attributes.TEXCOORD_0 = out.accessors.length - 1;
+          }
+        }
+        c.primitives.push(q);
+      }
+      out.meshes.push(c);
+    }
+    for (const n of g.nodes ?? []) {
+      const c: Json = { ...n };
+      delete c.skin; delete c.camera;
+      if (c.mesh !== undefined) c.mesh += meshOff;
+      if (c.children) c.children = c.children.map((x: number) => x + nodeOff);
+      out.nodes.push(c);
+    }
+    const roots: number[] = (g.scenes?.[g.scene ?? 0]?.nodes ?? []).map((x: number) => x + nodeOff);
+    if (animatedTargets.has(p.nom) || parentedTargets.has(p.nom)) {
+      let pivot = trackPivotByTarget.get(p.nom);
+      if (!pivot) {
+        const bx = assemblyBox([p]);
+        pivot = [(bx.min[0] + bx.max[0]) / 2, (bx.min[1] + bx.max[1]) / 2, (bx.min[2] + bx.max[2]) / 2];
+      }
+      const innerIdx = out.nodes.length;
+      out.nodes.push({
+        name: `${p.nom}_mesh`,
+        translation: [p.position[0] - pivot[0], p.position[1] - pivot[1], p.position[2] - pivot[2]],
+        rotation: quatXYZ(p.rotation),
+        scale: p.echelle,
+        children: roots,
+      });
+      const pivotIdx = out.nodes.length;
+      out.nodes.push({
+        name: p.nom,
+        translation: pivot,
+        rotation: [0, 0, 0, 1],
+        scale: [1, 1, 1],
+        children: [innerIdx],
+      });
+      out.scenes[0].nodes.push(pivotIdx);
+      placementNodes.set(p.nom, { nodeIdx: pivotIdx, pivot });
+    } else {
+      const nodeIdx = out.nodes.length;
+      out.nodes.push({ name: p.nom, translation: p.position, rotation: quatXYZ(p.rotation), scale: p.echelle, children: roots });
+      out.scenes[0].nodes.push(nodeIdx);
+      placementNodes.set(p.nom, { nodeIdx, pivot: [0, 0, 0] });
+    }
+  }
+
+  const pointNodes = new Map<string, number>();
+  for (const pt of points) {
+    const parent = pt.parent ? placementNodes.get(pt.parent) : undefined;
+    const node: Json = {
+      name: pt.id,
+      translation: parent ? [pt.position[0] - parent.pivot[0], pt.position[1] - parent.pivot[1], pt.position[2] - parent.pivot[2]] : pt.position,
+      ...(pt.rotation ? { rotation: quatXYZ(pt.rotation) } : {}),
+    };
+    const idx = out.nodes.length;
+    out.nodes.push(node);
+    pointNodes.set(pt.id, idx);
+    if (parent) {
+      out.nodes[parent.nodeIdx].children ??= [];
+      out.nodes[parent.nodeIdx].children.push(idx);
+    } else {
+      out.scenes[0].nodes.push(idx);
+    }
+  }
+
+  const effectNodes = new Map<string, { nodeIdx: number; basePos: Vec3; baseRot: [number, number, number, number]; restScale: Vec3 }>();
+  for (const ef of effets) {
+    const geo = buildEffectGeometry(ef);
+    const pushTyped = (arr: Float32Array | Uint16Array, type: string, componentType: number, withMinMax?: { min: Vec3; max: Vec3 }) => {
+      const buf = Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength);
+      const at = pushBin(buf);
+      out.bufferViews.push({ buffer: 0, byteOffset: at, byteLength: buf.length });
+      const acc: Json = {
+        bufferView: out.bufferViews.length - 1,
+        componentType,
+        count: type === "SCALAR" ? arr.length : arr.length / (COMPS[type] ?? 1),
+        type,
+        ...(withMinMax ? { min: withMinMax.min, max: withMinMax.max } : {}),
+      };
+      out.accessors.push(acc);
+      return out.accessors.length - 1;
+    };
+    const posAcc = pushTyped(geo.positions, "VEC3", 5126, { min: geo.min, max: geo.max });
+    const nrmAcc = pushTyped(geo.normals, "VEC3", 5126);
+    const colAcc = pushTyped(geo.colors, "VEC4", 5126);
+    const idxAcc = pushTyped(geo.indices, "SCALAR", 5123);
+    const opacite = Math.max(0.05, Math.min(1, Number.isFinite(ef.opacite) ? ef.opacite! : 0.85));
+    const emLin = hexToLinear(ef.emission || ef.couleur || "#38d9ff");
+    const matIdx = out.materials.length;
+    out.materials.push({
+      name: `effet/${ef.id}`,
+      doubleSided: true,
+      alphaMode: opacite < 0.99 || ef.forme === "cone" || ef.forme === "plan" ? "BLEND" : "OPAQUE",
+      pbrMetallicRoughness: {
+        baseColorFactor: [1, 1, 1, opacite],
+        metallicFactor: 0,
+        roughnessFactor: 0.25,
+      },
+      emissiveFactor: emLin,
+    });
+    const meshIdx = out.meshes.length;
+    out.meshes.push({
+      name: `effet_${ef.id}`,
+      primitives: [{
+        attributes: { POSITION: posAcc, NORMAL: nrmAcc, COLOR_0: colAcc },
+        indices: idxAcc,
+        material: matIdx,
+      }],
+    });
+    const ptParentIdx = ef.parent ? pointNodes.get(ef.parent) : undefined;
+    const plParent = ef.parent && ptParentIdx === undefined ? placementNodes.get(ef.parent) : undefined;
+    const basePos: Vec3 = plParent
+      ? [ef.position[0] - plParent.pivot[0], ef.position[1] - plParent.pivot[1], ef.position[2] - plParent.pivot[2]]
+      : [ef.position[0], ef.position[1], ef.position[2]];
+    const baseRot = quatXYZ(ef.rotation ?? [0, 0, 0]);
+    const restScale: Vec3 = ef.visibleAuRepos ? [1, 1, 1] : [1e-4, 1e-4, 1e-4];
+    const nodeIdx = out.nodes.length;
+    out.nodes.push({
+      name: ef.id,
+      mesh: meshIdx,
+      translation: basePos,
+      rotation: baseRot,
+      scale: restScale,
+    });
+    effectNodes.set(ef.id, { nodeIdx, basePos, baseRot, restScale });
+    if (ptParentIdx !== undefined) {
+      out.nodes[ptParentIdx].children ??= [];
+      out.nodes[ptParentIdx].children.push(nodeIdx);
+    } else if (plParent) {
+      out.nodes[plParent.nodeIdx].children ??= [];
+      out.nodes[plParent.nodeIdx].children.push(nodeIdx);
+    } else {
+      out.scenes[0].nodes.push(nodeIdx);
+    }
+  }
+
+  for (const clip of animations) {
+    const tracks = (clip.pistes ?? []).filter((tr) => (placementNodes.has(tr.cible) || effectNodes.has(tr.cible)) && tr.cles?.length);
+    if (!tracks.length) continue;
+    const dur = Math.max(0.05, Number(clip.duree) || 1);
+    const totalDur = clip.mode === "ping_pong" ? dur * 2 : dur;
+    const steps = Math.max(2, Math.min(240, Math.ceil(totalDur * 24)));
+    const times = new Float32Array(steps + 1);
+    for (let i = 0; i <= steps; i++) times[i] = (i / steps) * totalDur;
+    const timeAt = pushBin(Buffer.from(times.buffer, times.byteOffset, times.byteLength));
+    out.bufferViews.push({ buffer: 0, byteOffset: timeAt, byteLength: times.byteLength });
+    const timeAcc = out.accessors.length;
+    out.accessors.push({ bufferView: out.bufferViews.length - 1, componentType: 5126, count: steps + 1, type: "SCALAR", min: [0], max: [totalDur] });
+
+    const samplers: Json[] = [];
+    const channels: Json[] = [];
+    for (const tr of tracks) {
+      const efTarget = effectNodes.get(tr.cible);
+      const plTarget = efTarget ? undefined : placementNodes.get(tr.cible)!;
+      const targetNodeIdx = efTarget ? efTarget.nodeIdx : plTarget!.nodeIdx;
+      const pNode = plTarget ? plTarget.pivot : efTarget!.basePos;
+      const pTrack = tr.pivot ?? pNode;
+      const sortedCles = [...(tr.cles ?? [])].sort((a, b) => a.t - b.t);
+      const trans = new Float32Array((steps + 1) * 3);
+      const rot = new Float32Array((steps + 1) * 4);
+      const scl = new Float32Array((steps + 1) * 3);
+      let prevQ: [number, number, number, number] | null = null;
+      let varyTrans = false, varyRot = false, varyScl = false;
+      for (let i = 0; i <= steps; i++) {
+        const tSec = times[i]!;
+        const u = clip.mode === "ping_pong"
+          ? (tSec <= dur ? tSec / dur : Math.max(0, 2 - tSec / dur))
+          : Math.min(1, tSec / dur);
+        const pose = evalTrackAt(tr, u, clip.lissage, sortedCles);
+        const s: Vec3 = pose.visible
+          ? [
+              Math.abs(pose.echelle[0]) < 1e-4 ? 1e-4 : pose.echelle[0],
+              Math.abs(pose.echelle[1]) < 1e-4 ? 1e-4 : pose.echelle[1],
+              Math.abs(pose.echelle[2]) < 1e-4 ? 1e-4 : pose.echelle[2],
+            ]
+          : [1e-4, 1e-4, 1e-4];
+        let tx: number, ty: number, tz: number;
+        let q: [number, number, number, number];
+        if (efTarget) {
+          tx = efTarget.basePos[0] + pose.position[0];
+          ty = efTarget.basePos[1] + pose.position[1];
+          tz = efTarget.basePos[2] + pose.position[2];
+          q = mulQuat(efTarget.baseRot, quatXYZ(pose.rotation));
+          if (prevQ && prevQ[0] * q[0] + prevQ[1] * q[1] + prevQ[2] * q[2] + prevQ[3] * q[3] < 0) {
+            q = [-q[0], -q[1], -q[2], -q[3]];
+          }
+          prevQ = q;
+          const bq = efTarget.baseRot;
+          if (Math.abs(tx - efTarget.basePos[0]) > 1e-5 || Math.abs(ty - efTarget.basePos[1]) > 1e-5 || Math.abs(tz - efTarget.basePos[2]) > 1e-5) varyTrans = true;
+          if (Math.abs(q[0] - bq[0]) > 1e-5 || Math.abs(q[1] - bq[1]) > 1e-5 || Math.abs(q[2] - bq[2]) > 1e-5 || Math.abs(q[3] - bq[3]) > 1e-5) varyRot = true;
+          if (Math.abs(s[0] - efTarget.restScale[0]) > 1e-5 || Math.abs(s[1] - efTarget.restScale[1]) > 1e-5 || Math.abs(s[2] - efTarget.restScale[2]) > 1e-5) varyScl = true;
+        } else {
+          q = quatXYZ(pose.rotation);
+          if (prevQ && prevQ[0] * q[0] + prevQ[1] * q[1] + prevQ[2] * q[2] + prevQ[3] * q[3] < 0) {
+            q = [-q[0], -q[1], -q[2], -q[3]];
+          }
+          prevQ = q;
+          const dp: Vec3 = [pNode[0] - pTrack[0], pNode[1] - pTrack[1], pNode[2] - pTrack[2]];
+          const scaledDp: Vec3 = [dp[0] * s[0], dp[1] * s[1], dp[2] * s[2]];
+          const rotDp = rotateVecByQuat(scaledDp, q);
+          tx = pTrack[0] + pose.position[0] + rotDp[0];
+          ty = pTrack[1] + pose.position[1] + rotDp[1];
+          tz = pTrack[2] + pose.position[2] + rotDp[2];
+          if (Math.abs(tx - pNode[0]) > 1e-5 || Math.abs(ty - pNode[1]) > 1e-5 || Math.abs(tz - pNode[2]) > 1e-5) varyTrans = true;
+          if (Math.abs(q[0]) > 1e-5 || Math.abs(q[1]) > 1e-5 || Math.abs(q[2]) > 1e-5 || Math.abs(Math.abs(q[3]) - 1) > 1e-5) varyRot = true;
+          if (Math.abs(s[0] - 1) > 1e-5 || Math.abs(s[1] - 1) > 1e-5 || Math.abs(s[2] - 1) > 1e-5) varyScl = true;
+        }
+        trans[i * 3] = tx; trans[i * 3 + 1] = ty; trans[i * 3 + 2] = tz;
+        rot[i * 4] = q[0]; rot[i * 4 + 1] = q[1]; rot[i * 4 + 2] = q[2]; rot[i * 4 + 3] = q[3];
+        scl[i * 3] = s[0]; scl[i * 3 + 1] = s[1]; scl[i * 3 + 2] = s[2];
+      }
+      const addVecAcc = (buf: Float32Array, type: "VEC3" | "VEC4") => {
+        const at = pushBin(Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength));
+        out.bufferViews.push({ buffer: 0, byteOffset: at, byteLength: buf.byteLength });
+        const accIdx = out.accessors.length;
+        out.accessors.push({ bufferView: out.bufferViews.length - 1, componentType: 5126, count: steps + 1, type });
+        return accIdx;
+      };
+      const emit: Array<[string, Float32Array, "VEC3" | "VEC4"]> = [];
+      if (varyTrans || (!varyRot && !varyScl)) emit.push(["translation", trans, "VEC3"]);
+      if (varyRot) emit.push(["rotation", rot, "VEC4"]);
+      if (varyScl) emit.push(["scale", scl, "VEC3"]);
+      for (const [path, arr, type] of emit) {
+        const sIdx = samplers.length;
+        samplers.push({ input: timeAcc, interpolation: "LINEAR", output: addVecAcc(arr, type) });
+        channels.push({ sampler: sIdx, target: { node: targetNodeIdx, path } });
+      }
+    }
+    if (channels.length) out.animations.push({ name: clip.nom || clip.id, channels, samplers });
+  }
+
+  for (const k of ["meshes", "accessors", "bufferViews", "materials", "textures", "images", "samplers", "animations"]) if (!out[k].length) delete out[k];
+  if (used.size) out.extensionsUsed = [...used];
+  if (required.size) out.extensionsRequired = [...required];
+  return writeGlb(out, Buffer.concat(chunks));
+}

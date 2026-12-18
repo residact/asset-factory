@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>aperçu .glb (usine)</title>
+<script type="importmap">
+  { "imports": { "three": "/vendor/three/build/three.module.js", "three/addons/": "/vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body style="margin:0;background:#171314">
+<script type="module">
+// Aperçu d'un .glb rendu par three.js :
+// - window.rendre() : planche 2 × 2 (face, côté droit, dessus, 3/4 avant)
+// - window.rendreAngles() : 6 vues séparées + planche 3×2 (+ poses d'animation si anim=1)
+// - window.rendreAngleCustom() : prise de vue sphérique (azimuth, élévation, distance, temps d'animation)
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+
+const params = new URLSearchParams(location.search);
+const size = Math.min(2048, Math.max(256, Number(params.get("size") ?? 1024)));
+
+const VUES_QUAD = [
+  ["face", [0, 0, 1], [0, 1, 0]],
+  ["côté droit", [-1, 0, 0], [0, 1, 0]],
+  ["dessus", [0, 1, 0], [0, 0, 1]],
+  ["3/4 avant", [-1, 0.65, 1.15], [0, 1, 0]],
+];
+
+const VUES_SIX = [
+  ["face", [0, 0, 1], [0, 1, 0]],
+  ["arriere", [0, 0, -1], [0, 1, 0]],
+  ["cote_droit", [-1, 0, 0], [0, 1, 0]],
+  ["cote_gauche", [1, 0, 0], [0, 1, 0]],
+  ["dessus", [0, 1, 0], [0, 0, 1]],
+  ["trois_quarts", [-1, 0.65, 1.15], [0, 1, 0]],
+];
+
+async function initModel(tileSize) {
+  const gltf = await new GLTFLoader().loadAsync(params.get("glb"));
+  const model = gltf.scene;
+  const box = new THREE.Box3().setFromObject(model);
+  if (box.isEmpty()) throw new Error("modèle sans maillage");
+  const center = box.getCenter(new THREE.Vector3());
+  const radius = Math.max(box.getSize(new THREE.Vector3()).length() * 0.5, 0.01);
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+  renderer.setPixelRatio(1);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.setSize(tileSize, tileSize);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0.09, 0.075, 0.08);
+  scene.add(new THREE.HemisphereLight(0x8c99b3, 0x33292b, 1.1));
+  const sun = new THREE.DirectionalLight(0xffffff, 1.4);
+  sun.position.set(-2, 3, 2);
+  scene.add(sun);
+  const fill = new THREE.DirectionalLight(0xdbe6ff, 0.45);
+  fill.position.set(2, -1, -2);
+  scene.add(fill);
+  scene.add(model);
+
+  const camera = new THREE.PerspectiveCamera(35, 1, radius / 400, radius * 40);
+  const baseDist = (radius / Math.sin(THREE.MathUtils.degToRad(35 * 0.5))) * 0.8;
+  const s = box.getSize(new THREE.Vector3());
+  return { gltf, model, renderer, scene, camera, center, baseDist, boite: [s.x, s.y, s.z] };
+}
+
+function renderShot(ctx, dir, up, distMul = 1, label = "") {
+  const { renderer, scene, camera, center, baseDist } = ctx;
+  camera.position.set(...dir).normalize().multiplyScalar(baseDist * distMul).add(center);
+  camera.up.set(...up);
+  camera.lookAt(center);
+  renderer.render(scene, camera);
+  if (!label) return renderer.domElement.toDataURL("image/png");
+  const w = renderer.domElement.width, h = renderer.domElement.height;
+  const canvas = document.createElement("canvas");
+  canvas.width = w; canvas.height = h;
+  const c2 = canvas.getContext("2d");
+  c2.drawImage(renderer.domElement, 0, 0);
+  const fs = Math.max(14, Math.floor(w / 28));
+  c2.font = `${fs}px sans-serif`;
+  c2.fillStyle = "#00000088";
+  c2.fillRect(6, 6, c2.measureText(label).width + 14, fs + 10);
+  c2.fillStyle = "#f2eeee";
+  c2.fillText(label, 13, 8 + fs);
+  return canvas.toDataURL("image/png");
+}
+
+window.rendre = async function rendre() {
+  const half = Math.floor(size / 2);
+  const ctx = await initModel(half);
+  const sheet = document.createElement("canvas");
+  sheet.width = size; sheet.height = size;
+  const sctx = sheet.getContext("2d");
+  sctx.fillStyle = "#171314";
+  sctx.fillRect(0, 0, size, size);
+  sctx.font = `${Math.max(14, Math.floor(half / 28))}px sans-serif`;
+  sctx.fillStyle = "#d9ccc7";
+  VUES_QUAD.forEach(([nom, dir, up], i) => {
+    ctx.camera.position.set(...dir).normalize().multiplyScalar(ctx.baseDist).add(ctx.center);
+    ctx.camera.up.set(...up);
+    ctx.camera.lookAt(ctx.center);
+    ctx.renderer.render(ctx.scene, ctx.camera);
+    sctx.drawImage(ctx.renderer.domElement, (i % 2) * half, Math.floor(i / 2) * half);
+    sctx.fillText(nom, 10 + (i % 2) * half, 6 + Math.max(14, Math.floor(half / 28)) + Math.floor(i / 2) * half);
+  });
+  ctx.renderer.dispose();
+  return { png: sheet.toDataURL("image/png"), boite: ctx.boite };
+};
+
+window.rendreAngles = async function rendreAngles() {
+  const tile = Math.min(768, Math.max(256, size));
+  const ctx = await initModel(tile);
+  const vues = [];
+  const sheet = document.createElement("canvas");
+  sheet.width = tile * 3; sheet.height = tile * 2;
+  const sctx = sheet.getContext("2d");
+  sctx.fillStyle = "#171314";
+  sctx.fillRect(0, 0, sheet.width, sheet.height);
+
+  VUES_SIX.forEach(([nom, dir, up], i) => {
+    const png = renderShot(ctx, dir, up, 1, nom);
+    vues.push({ nom, png });
+    sctx.drawImage(ctx.renderer.domElement, (i % 3) * tile, Math.floor(i / 3) * tile);
+    const fs = Math.max(14, Math.floor(tile / 26));
+    sctx.font = `${fs}px sans-serif`;
+    sctx.fillStyle = "#d9ccc7";
+    sctx.fillText(nom, 10 + (i % 3) * tile, 8 + fs + Math.floor(i / 3) * tile);
+  });
+
+  if (params.get("anim") === "1" && ctx.gltf.animations?.length) {
+    const baseTransforms = [];
+    ctx.model.traverse((n) => baseTransforms.push([n, n.position.clone(), n.quaternion.clone(), n.scale.clone()]));
+    const restoreBase = () => {
+      for (const [n, p, q, s] of baseTransforms) {
+        n.position.copy(p);
+        n.quaternion.copy(q);
+        n.scale.copy(s);
+      }
+      ctx.model.updateMatrixWorld(true);
+    };
+    const renderAnimStrip = (clipIdx, fracs, dir, up, distMul, prefix, keepIndividual = false) => {
+      restoreBase();
+      const clip = ctx.gltf.animations[clipIdx];
+      const clipName = (clip.name || `clip${clipIdx}`).replace(/[^\w.-]+/g, "_");
+      const mixer = new THREE.AnimationMixer(ctx.model);
+      const action = mixer.clipAction(clip);
+      action.setLoop(THREE.LoopOnce, 1);
+      action.clampWhenFinished = true;
+      action.play();
+      const dur = Math.max(0.05, clip.duration || 1);
+      const strip = document.createElement("canvas");
+      strip.width = tile * fracs.length;
+      strip.height = tile;
+      const stCtx = strip.getContext("2d");
+      stCtx.fillStyle = "#171314";
+      stCtx.fillRect(0, 0, strip.width, strip.height);
+      fracs.forEach((frac, idx) => {
+        const t = frac * dur;
+        mixer.setTime(t);
+        ctx.model.updateMatrixWorld(true);
+        const lbl = `${clip.name || "clip"} · ${Math.round(frac * 100)}% (${t.toFixed(2)}s)`;
+        const png = renderShot(ctx, dir, up, distMul, lbl);
+        stCtx.drawImage(ctx.renderer.domElement, idx * tile, 0);
+        const fs = Math.max(13, Math.floor(tile / 28));
+        stCtx.font = `${fs}px sans-serif`;
+        stCtx.fillStyle = "#000000aa";
+        stCtx.fillRect(idx * tile + 6, 6, stCtx.measureText(lbl).width + 14, fs + 10);
+        stCtx.fillStyle = "#f2eeee";
+        stCtx.fillText(lbl, idx * tile + 13, 8 + fs);
+        if (keepIndividual && (frac === 0 || frac === 0.5 || frac === 1)) {
+          vues.push({ nom: `anim_${clipName}_${Math.round(frac * 100)}pct`, png });
+        }
+      });
+      action.stop();
+      mixer.stopAllAction();
+      vues.push({ nom: `${prefix}_${clipName}`, png: strip.toDataURL("image/png") });
+    };
+
+    const rawClip = params.has("clip") ? Number(params.get("clip")) : (ctx.gltf.animations.length - 1);
+    const clipIdx = Math.max(0, Math.min(ctx.gltf.animations.length - 1, Number.isFinite(rawClip) ? rawClip : (ctx.gltf.animations.length - 1)));
+    renderAnimStrip(clipIdx, [0, 0.25, 0.5, 0.75, 1], [-1, 0.55, 1.15], [0, 1, 0], 1.05, "anim_seq_34", true);
+    renderAnimStrip(clipIdx, [0, 0.25, 0.5, 0.75, 1], [1.1, 0.35, -1.15], [0, 1, 0], 1.05, "anim_seq_arriere", false);
+
+    let others = 0;
+    for (let i = 0; i < ctx.gltf.animations.length && others < 2; i++) {
+      if (i === clipIdx) continue;
+      others++;
+      renderAnimStrip(i, [0, 0.5, 1], [-1, 0.55, 1.15], [0, 1, 0], 1.05, "anim_check", false);
+    }
+    restoreBase();
+  }
+
+  ctx.renderer.dispose();
+  return { vues, sheet: sheet.toDataURL("image/png"), boite: ctx.boite };
+};
+
+window.rendreAngleCustom = async function rendreAngleCustom() {
+  const tile = Math.min(1024, Math.max(256, size));
+  const ctx = await initModel(tile);
+  const az = THREE.MathUtils.degToRad(Number(params.get("az") ?? -35));
+  const el = THREE.MathUtils.degToRad(Math.max(-85, Math.min(85, Number(params.get("el") ?? 22))));
+  const distMul = Math.max(0.35, Math.min(4, Number(params.get("dist") ?? 1)));
+  const dir = [Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az)];
+
+  const animTime = params.has("t") ? Number(params.get("t")) : null;
+  let animLabel = "";
+  if (animTime !== null && Number.isFinite(animTime) && ctx.gltf.animations?.length) {
+    const rawClip = params.has("clip") ? Number(params.get("clip")) : (ctx.gltf.animations.length - 1);
+    const clipIdx = Math.max(0, Math.min(ctx.gltf.animations.length - 1, Number.isFinite(rawClip) ? rawClip : (ctx.gltf.animations.length - 1)));
+    const clip = ctx.gltf.animations[clipIdx];
+    const mixer = new THREE.AnimationMixer(ctx.model);
+    const action = mixer.clipAction(clip);
+    action.setLoop(THREE.LoopOnce, 1);
+    action.clampWhenFinished = true;
+    action.play();
+    mixer.setTime(Math.max(0, animTime));
+    ctx.model.updateMatrixWorld(true);
+    animLabel = ` · c${clipIdx} t=${animTime.toFixed(2)}s`;
+  }
+
+  const label = `az=${params.get("az") ?? -35}° el=${params.get("el") ?? 22}°${animLabel}`;
+  const png = renderShot(ctx, dir, [0, 1, 0], distMul, label);
+  ctx.renderer.dispose();
+  return { png, boite: ctx.boite };
+};
+
+window.rendreAnimStrip = async function rendreAnimStrip() {
+  const tile = Math.min(768, Math.max(256, size));
+  const ctx = await initModel(tile);
+  const az = THREE.MathUtils.degToRad(Number(params.get("az") ?? 145));
+  const el = THREE.MathUtils.degToRad(Math.max(-85, Math.min(85, Number(params.get("el") ?? 18))));
+  const distMul = Math.max(0.35, Math.min(4, Number(params.get("dist") ?? 1.05)));
+  const dir = [Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az)];
+  const rawTemps = (params.get("temps") || "0,0.25,0.5,0.75,1")
+    .split(",")
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n >= 0 && n <= 1);
+  const fracs = rawTemps.length ? rawTemps.slice(0, 8) : [0, 0.25, 0.5, 0.75, 1];
+  const strip = document.createElement("canvas");
+  strip.width = tile * fracs.length;
+  strip.height = tile;
+  const stCtx = strip.getContext("2d");
+  stCtx.fillStyle = "#171314";
+  stCtx.fillRect(0, 0, strip.width, strip.height);
+
+  if (ctx.gltf.animations?.length) {
+    const rawClip = params.has("clip") ? Number(params.get("clip")) : (ctx.gltf.animations.length - 1);
+    const clipIdx = Math.max(0, Math.min(ctx.gltf.animations.length - 1, Number.isFinite(rawClip) ? rawClip : (ctx.gltf.animations.length - 1)));
+    const clip = ctx.gltf.animations[clipIdx];
+    const mixer = new THREE.AnimationMixer(ctx.model);
+    const action = mixer.clipAction(clip);
+    action.setLoop(THREE.LoopOnce, 1);
+    action.clampWhenFinished = true;
+    action.play();
+    const dur = Math.max(0.05, clip.duration || 1);
+    fracs.forEach((frac, idx) => {
+      const t = frac * dur;
+      mixer.setTime(t);
+      ctx.model.updateMatrixWorld(true);
+      const lbl = `${clip.name || "clip"} · ${Math.round(frac * 100)}% (${t.toFixed(2)}s)`;
+      renderShot(ctx, dir, [0, 1, 0], distMul, lbl);
+      stCtx.drawImage(ctx.renderer.domElement, idx * tile, 0);
+      const fs = Math.max(13, Math.floor(tile / 28));
+      stCtx.font = `${fs}px sans-serif`;
+      stCtx.fillStyle = "#000000aa";
+      stCtx.fillRect(idx * tile + 6, 6, stCtx.measureText(lbl).width + 14, fs + 10);
+      stCtx.fillStyle = "#f2eeee";
+      stCtx.fillText(lbl, idx * tile + 13, 8 + fs);
+    });
+    action.stop();
+    mixer.stopAllAction();
+  } else {
+    renderShot(ctx, dir, [0, 1, 0], distMul, "aucune animation");
+    stCtx.drawImage(ctx.renderer.domElement, 0, 0);
+  }
+  ctx.renderer.dispose();
+  return { png: strip.toDataURL("image/png"), boite: ctx.boite };
+};
+
+window.rendreVideoFrames = async function rendreVideoFrames() {
+  const mode = params.get("mode") === "turntable" ? "turntable" : "animation";
+  const tile = Math.min(768, Math.max(256, size));
+  const frames = Math.min(60, Math.max(6, Number(params.get("frames") ?? 28)));
+  const split = params.get("split") === "1" && mode === "animation";
+  const ctx = await initModel(tile);
+  const baseAz = THREE.MathUtils.degToRad(Number(params.get("az") ?? (mode === "turntable" ? 0 : -35)));
+  const baseEl = THREE.MathUtils.degToRad(Math.max(-85, Math.min(85, Number(params.get("el") ?? 18))));
+  const distMul = Math.max(0.35, Math.min(4, Number(params.get("dist") ?? 1.05)));
+
+  const canvas = document.createElement("canvas");
+  canvas.width = split ? tile * 2 : tile;
+  canvas.height = tile;
+  const c2 = canvas.getContext("2d");
+
+  let clipName = "";
+  let duration = 0;
+  let mixer = null;
+  let action = null;
+  if (mode === "animation" && ctx.gltf.animations?.length) {
+    const rawClip = params.has("clip") ? Number(params.get("clip")) : (ctx.gltf.animations.length - 1);
+    const clipIdx = Math.max(0, Math.min(ctx.gltf.animations.length - 1, Number.isFinite(rawClip) ? rawClip : (ctx.gltf.animations.length - 1)));
+    const clip = ctx.gltf.animations[clipIdx];
+    clipName = clip.name || `clip_${clipIdx}`;
+    duration = Math.max(0.05, clip.duration || 1);
+    mixer = new THREE.AnimationMixer(ctx.model);
+    action = mixer.clipAction(clip);
+    action.setLoop(THREE.LoopOnce, 1);
+    action.clampWhenFinished = true;
+    action.play();
+  }
+
+  const drawLabel = (text, x = 0) => {
+    const fs = Math.max(13, Math.floor(tile / 26));
+    c2.font = `${fs}px sans-serif`;
+    c2.fillStyle = "#000000a0";
+    c2.fillRect(x + 6, 6, c2.measureText(text).width + 14, fs + 10);
+    c2.fillStyle = "#f2eeee";
+    c2.fillText(text, x + 13, 8 + fs);
+  };
+
+  for (let i = 0; i < frames; i++) {
+    const u = frames > 1 ? i / (frames - 1) : 0;
+    if (mode === "turntable") {
+      const az = baseAz + (i / frames) * Math.PI * 2;
+      const el = Math.max(-1.4, Math.min(1.4, baseEl + Math.sin((i / frames) * Math.PI * 2) * 0.14));
+      const dir = [Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az)];
+      ctx.camera.position.set(...dir).normalize().multiplyScalar(ctx.baseDist * distMul).add(ctx.center);
+      ctx.camera.up.set(0, 1, 0);
+      ctx.camera.lookAt(ctx.center);
+      ctx.renderer.render(ctx.scene, ctx.camera);
+      c2.drawImage(ctx.renderer.domElement, 0, 0);
+      const deg = Math.round(((i / frames) * 360) % 360);
+      drawLabel(`turntable 360° · ${deg}°`, 0);
+    } else {
+      if (mixer && duration > 0) {
+        mixer.setTime(u * duration);
+        ctx.model.updateMatrixWorld(true);
+      }
+      const pct = Math.round(u * 100);
+      if (split) {
+        const d1 = [-1, 0.55, 1.15];
+        ctx.camera.position.set(...d1).normalize().multiplyScalar(ctx.baseDist * distMul).add(ctx.center);
+        ctx.camera.up.set(0, 1, 0);
+        ctx.camera.lookAt(ctx.center);
+        ctx.renderer.render(ctx.scene, ctx.camera);
+        c2.drawImage(ctx.renderer.domElement, 0, 0);
+        drawLabel(`${clipName || "anim"} · 3/4 avant · ${pct}%`, 0);
+
+        const d2 = [1.1, 0.35, -1.15];
+        ctx.camera.position.set(...d2).normalize().multiplyScalar(ctx.baseDist * distMul).add(ctx.center);
+        ctx.camera.up.set(0, 1, 0);
+        ctx.camera.lookAt(ctx.center);
+        ctx.renderer.render(ctx.scene, ctx.camera);
+        c2.drawImage(ctx.renderer.domElement, tile, 0);
+        drawLabel(`3/4 arrière · ${(u * duration).toFixed(2)}s`, tile);
+      } else {
+        const dir = [Math.cos(baseEl) * Math.sin(baseAz), Math.sin(baseEl), Math.cos(baseEl) * Math.cos(baseAz)];
+        ctx.camera.position.set(...dir).normalize().multiplyScalar(ctx.baseDist * distMul).add(ctx.center);
+        ctx.camera.up.set(0, 1, 0);
+        ctx.camera.lookAt(ctx.center);
+        ctx.renderer.render(ctx.scene, ctx.camera);
+        c2.drawImage(ctx.renderer.domElement, 0, 0);
+        drawLabel(`${clipName || "anim"} · ${pct}% (${(u * duration).toFixed(2)}s)`, 0);
+      }
+    }
+    const jpg = canvas.toDataURL("image/jpeg", 0.85);
+    if (typeof globalThis.usineVideoFrame === "function") {
+      await globalThis.usineVideoFrame(jpg);
+    }
+  }
+
+  action?.stop();
+  mixer?.stopAllAction();
+  ctx.renderer.dispose();
+  return { count: frames, width: canvas.width, height: canvas.height, clipName, duration, boite: ctx.boite };
+};
+</script>
+</body>
+</html>
