@@ -8,7 +8,7 @@ Installer Node 24 ou supérieur et placer meta-factory à côté de ce dépôt. 
 lancer les commandes suivantes.
 
 ```sh
-(cd ../meta-factory && npm ci)
+(cd ../../meta-factory && npm ci)
 npm ci
 npm run check
 npm test
@@ -35,7 +35,7 @@ npm test
   racine de l’hôte ou de son sous-dossier factory. Les traitements avancés utilisent Sculta,
   gltfpack et FFmpeg. Les tests de rendu et de compression sont exécutés chez l’hôte Three.js.
 
-Voir [le guide commun](../meta-factory/docs/FACTORY.md) pour les rôles et les surcharges.
+Voir [le guide commun](../../meta-factory/docs/FACTORY.md) pour les rôles et les surcharges.
 
 ## Contrôle vidéo des GLB
 
