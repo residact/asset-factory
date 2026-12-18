@@ -1,7 +1,7 @@
 // Rendu d'un .glb par three.js dans un navigateur headless (Chromium, WebGL logiciel SwiftShader) piloté par CDP :
 // planche 2 × 2 (face, côté, dessus, 3/4) pour les aperçus d'atelier, et comparaison de silhouettes aux images de
 // référence. Pages : factory/web/rendu/apercu.html et factory/web/rendu/comparer.html ; navigateur : le pilote CDP
-// du gabarit (template/tools/web/browser.mjs), sans dépendance.
+// partagé de asset-factory, sans dépendance.
 import { createServer, type Server } from "node:http";
 import { createReadStream, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -59,9 +59,9 @@ async function startRenduServer(root: string, fichiers: Fichiers): Promise<{ url
   return { url: `http://127.0.0.1:${port}`, close: () => { server.closeAllConnections?.(); server.close(); } };
 }
 
-/** Le pilote CDP du gabarit (template/tools/web/browser.mjs) : lancement de Chromium et onglet commandé par DevTools. */
+/** Le pilote CDP partagé de asset-factory : lancement de Chromium et onglet commandé par DevTools. */
 async function cdp() {
-  const mod = await import(pathToFileURL(join(toolingRoot(), "template", "tools", "web", "browser.mjs")).href);
+  const mod = await import(pathToFileURL(join(import.meta.dirname, "browser.mjs")).href);
   return mod as { withBrowser: (fn: (b: unknown) => Promise<unknown>, opts: { root: string }) => Promise<unknown> };
 }
 

@@ -247,6 +247,7 @@ export abstract class AssetFactory<M extends Manifest = Manifest> extends Produc
     return activeAtelierTasks.length;
   }
   protected async dispatchChildren(free: number) {
+      if (this.closing) return;
       if (this.atelierNode) {
         await this.request(this.atelierNode.address, dispatch, Math.max(0, free), `dispatch:${++this.dispatchCycle}`);
       }

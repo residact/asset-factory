@@ -12,7 +12,7 @@ const KINDS: Record<string, AssetKind> = {
   ".glb": "modele", ".gltf": "modele",
   ".png": "texture", ".jpg": "texture", ".jpeg": "texture", ".webp": "texture",
   ".material": "materiau",
-  ".glsl": "shader", ".frag": "shader", ".vert": "shader",
+  ".wgsl": "shader", ".glsl": "shader", ".frag": "shader", ".vert": "shader",
   ".ogg": "son", ".wav": "son", ".mp3": "son",
   ".sculta": "source", ".blend": "source", ".fbx": "source", ".obj": "source",
 };
@@ -39,8 +39,8 @@ export type AssetEntry = {
   versions: number;             // nombre de commits qui l'ont touché
 };
 
-const SKIP = new Set([".tmp", "export", "tests"]);
-const USAGE_EXT = new Set([".js", ".mjs", ".html", ".css", ".json", ".sculta", ".glsl"]);
+const SKIP = new Set([".tmp", "target", "export", "tests"]);
+const USAGE_EXT = new Set([".rs", ".wgsl", ".js", ".mjs", ".html", ".css", ".json", ".sculta", ".glsl"]);
 const MAX_SCAN_BYTES = 512 * 1024;
 const normRel = (p: string) => p.replace(/\\/g, "/");
 

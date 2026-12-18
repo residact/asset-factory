@@ -30,7 +30,7 @@ npm test
   `mountAssetRoutes(app, F, wrap, body, HttpError)` depuis asset-factory/routes.
   Exposer `plugins: f => ({ atelier: !!f.atelierNode })`. Enregistrer le dossier web avec
   l’entrée plugin.js dans mountUI. Fournir une import map pour three et three/addons/.
-- Le rendu 3D utilise Chromium, Three.js dans .tooling, le pilote template/tools/web/browser.mjs
+- Le rendu 3D utilise Chromium, Three.js dans .tooling, le pilote partagé src/browser.mjs
   et les binaires de l’hôte. Définir FACTORY_ROOT si le répertoire de lancement diffère de la
   racine de l’hôte ou de son sous-dossier factory. Les traitements avancés utilisent Sculta,
   gltfpack et FFmpeg. Les tests de rendu et de compression sont exécutés chez l’hôte Three.js.
